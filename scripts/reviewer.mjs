@@ -508,7 +508,7 @@ async function completeWithAntigravity(
   }
   const problems = [];
   for (const model of laneModels(lane)) {
-    const sandbox = mkdtempSync(join(tmpdir(), "cliproxy-review-"));
+    const sandbox = mkdtempSync(join(tmpdir(), "reviewer-"));
     try {
       const args = [
         "--sandbox",
@@ -564,7 +564,7 @@ async function completeWithAntigravity(
 // Returns the first choice as { message: { content }, finish_reason } from
 // either a streamed (server-sent events) or a plain JSON completion body.
 export function parseCompletion(body) {
-  if (!/^\s*(data|event|:)/u.test(body)) {
+  if (body.trimStart().startsWith("{")) {
     return JSON.parse(body)?.choices?.[0];
   }
   let content = "";
@@ -574,7 +574,8 @@ export function parseCompletion(body) {
     const data = line.slice(5).trim();
     if (data === "" || data === "[DONE]") continue;
     const chunk = JSON.parse(data)?.choices?.[0];
-    if (typeof chunk?.delta?.content === "string") content += chunk.delta.content;
+    if (typeof chunk?.delta?.content === "string")
+      content += chunk.delta.content;
     if (chunk?.finish_reason != null) finish = chunk.finish_reason;
   }
   return { finish_reason: finish, message: { content } };

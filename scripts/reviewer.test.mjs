@@ -204,13 +204,15 @@ void describe("complete", () => {
 
   void it("streams the request and assembles a streamed answer", async () => {
     let request;
-    const chunk = (choice) => `data: ${JSON.stringify({ choices: [choice] })}\n\n`;
+    const chunk = (choice) =>
+      `data: ${JSON.stringify({ choices: [choice] })}\n\n`;
     const fetchImpl = async (_url, init) => {
       request = JSON.parse(init.body);
       return {
         ok: true,
         status: 200,
         text: async () =>
+          "retry: 1000\nid: 1\n" +
           ": keep-alive\n\n" +
           chunk({ delta: { reasoning_content: "thinking" } }) +
           chunk({ delta: { content: "No " } }) +
@@ -298,7 +300,7 @@ void describe("complete", () => {
       ["--print-timeout", "0s"],
     );
     assert.equal(call.options.killSignal, "SIGKILL");
-    assert.match(call.options.cwd, /cliproxy-review-/u);
+    assert.match(call.options.cwd, /reviewer-/u);
   });
 
   void it("refuses the Gemini lane while Antigravity has MCP servers enabled", async () => {
