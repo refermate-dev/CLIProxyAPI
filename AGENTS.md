@@ -69,8 +69,18 @@ go build -o test-output ./cmd/server && rm test-output # Verify compile (REQUIRE
   task-scoped diffs and `review-lines -- <file:start-end>` for exact snippets.
   Never invoke a reviewer over the whole dirty checkout.
 - `scripts/reviewer.sh` runs `scripts/reviewer.mjs`, which sends only the
-  requested files or line ranges, as text, to the local CLIProxyAPI (the Gemini
-  lane uses the Antigravity CLI). Model pins, fallbacks and overrides are in its
+  requested files or line ranges to the local CLIProxyAPI (`/v1/responses` with
+  `store: false`; the Gemini lane uses the Antigravity CLI with strict
+  tool-denial `--settings` and blocks if `antigravity mcp list` shows any
+  enabled MCP server). No lane starts MCP servers or accesses the checkout.
+  Built-in provider web search is enabled by default so reviewers can verify
+  version-matched official docs and official/native agent skills for external
+  libraries or APIs (never third-party skills, skipped for purely internal
+  logic, with search queries restricted to public package, version, API, and
+  doc terms). Pass `--no-web` or `REVIEWER_WEB_SEARCH=0` when reviewing
+  material that must not risk entering search queries (Codex and Claude omit
+  the search tool; Gemini fails closed because Antigravity cannot disable
+  built-in `search_web`). Model pins, fallbacks and overrides are in its
   header; `scripts/reviewer.sh doctor --reviewer all` checks every lane.
 - For non-trivial changes, review the completed plan once before implementation
   and the complete task diff once after focused verification. In a dirty

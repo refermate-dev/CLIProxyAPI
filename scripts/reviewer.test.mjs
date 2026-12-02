@@ -15,15 +15,20 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 
 import {
+  ANTIGRAVITY_SETTINGS,
   complete,
   FAMILIES,
   filesMaterial,
+  instructionsFor,
   lanes,
   linesMaterial,
   main,
   MAX_ARGV_PROMPT_BYTES,
+  parseArgs,
+  parseResponse,
   pickNewestForFamily,
   ReviewerError,
+  webSearchEnabled,
 } from "./reviewer.mjs";
 
 let repo;
@@ -123,12 +128,11 @@ void describe("lanes", () => {
     assert.throws(() => lanes({ CODEX_REVIEWER_EFFORT: "low" }), ReviewerError);
   });
 
-  void it("configures the Gemini lane with Antigravity's thought level", () => {
+  void it("configures the Gemini lane with Antigravity transport", () => {
     assert.deepEqual(lanes({}).gemini, {
       effort: "high",
       fallback: "neon",
       model: "carbon",
-      parameter: "thought_level",
       transport: "antigravity",
     });
     assert.equal(
@@ -186,6 +190,21 @@ void describe("lanes", () => {
 
 const NO_MCP = "NAME      TYPE   STATUS   COMMAND/URL\n";
 
+const completedResponse = (text, extraOutput = []) => ({
+  output: [
+    ...extraOutput,
+    {
+      content: [{ text, type: "output_text" }],
+      role: "assistant",
+      type: "message",
+    },
+  ],
+  status: "completed",
+});
+
+const sseEvent = (type, payload) =>
+  `event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`;
+
 void describe("complete", () => {
   const env = {
     CLIPROXY_API_KEY: "sk-test-key",
@@ -202,25 +221,36 @@ void describe("complete", () => {
     text: async () => JSON.stringify(json),
   });
 
-  void it("treats a truncated answer as incomplete and tries the fallback", async () => {
+  void it("treats an incomplete response as incomplete and tries the fallback", async () => {
     const calls = [];
     const fetchImpl = async (_url, init) => {
       calls.push(JSON.parse(init.body).model);
-      const finish = calls.length === 1 ? "length" : "stop";
-      return reply(200, {
-        choices: [{ finish_reason: finish, message: { content: "done" } }],
-      });
+      if (calls.length === 1) {
+        return reply(200, {
+          incomplete_details: { reason: "max_output_tokens" },
+          output: [
+            {
+              content: [{ text: "partial", type: "output_text" }],
+              role: "assistant",
+              type: "message",
+            },
+          ],
+          status: "incomplete",
+        });
+      }
+      return reply(200, completedResponse("done"));
     };
     const result = await complete(lane, "x", { env, fetchImpl });
     assert.deepEqual(calls, ["primary-model", "fallback-model"]);
     assert.equal(result.model, "fallback-model");
+    assert.equal(result.text, "done");
   });
 
-  void it("streams the request and assembles a streamed answer", async () => {
+  void it("posts to /v1/responses with store:false, reasoning.effort, web_search, and parses streamed output", async () => {
+    let requestUrl;
     let request;
-    const chunk = (choice) =>
-      `data: ${JSON.stringify({ choices: [choice] })}\n\n`;
-    const fetchImpl = async (_url, init) => {
+    const fetchImpl = async (url, init) => {
+      requestUrl = String(url);
       request = JSON.parse(init.body);
       return {
         ok: true,
@@ -228,20 +258,77 @@ void describe("complete", () => {
         text: async () =>
           "retry: 1000\nid: 1\n" +
           ": keep-alive\n\n" +
-          chunk({ delta: { reasoning_content: "thinking" } }) +
-          chunk({ delta: { content: "No " } }) +
-          chunk({ delta: { content: "defects." } }) +
-          chunk({ delta: {}, finish_reason: "stop" }) +
-          "data: [DONE]\n\n",
+          sseEvent("response.output_item.done", {
+            item: {
+              action: { query: "sdk docs", type: "search" },
+              id: "ws_1",
+              status: "completed",
+              type: "web_search_call",
+            },
+            output_index: 0,
+          }) +
+          sseEvent("response.output_item.added", {
+            item: {
+              id: "msg_1",
+              phase: "final_answer",
+              role: "assistant",
+              type: "message",
+            },
+            output_index: 1,
+          }) +
+          sseEvent("response.output_text.delta", {
+            delta: "No ",
+            item_id: "msg_1",
+            output_index: 1,
+          }) +
+          sseEvent("response.output_text.delta", {
+            delta: "defects.",
+            item_id: "msg_1",
+            output_index: 1,
+          }) +
+          sseEvent("response.completed", {
+            response: completedResponse("No defects.", [
+              { id: "ws_1", status: "completed", type: "web_search_call" },
+            ]),
+          }),
       };
     };
     const result = await complete(lane, "x", { env, fetchImpl });
+    assert.equal(requestUrl, "http://stub/v1/responses");
     assert.equal(request.stream, true);
+    assert.equal(request.store, false);
+    assert.deepEqual(request.reasoning, { effort: "high" });
+    assert.deepEqual(request.tools, [{ type: "web_search" }]);
+    assert.equal(request.instructions, undefined);
+    assert.match(request.input, /official\/native agent skills/u);
+    assert.match(request.input, /\n\nx$/u);
     assert.equal(result.text, "No defects.");
     assert.equal(result.model, "primary-model");
   });
 
-  void it("treats a streamed answer without a stop as incomplete", async () => {
+  void it("omits tools when webSearch is disabled on proxy lanes", async () => {
+    let request;
+    const fetchImpl = async (_url, init) => {
+      request = JSON.parse(init.body);
+      return reply(200, completedResponse("done"));
+    };
+    await complete(lane, "x", { env, fetchImpl, webSearch: false });
+    assert.equal(request.tools, undefined);
+    assert.equal(request.store, false);
+    assert.equal(request.instructions, undefined);
+    assert.match(request.input, /Do not use web search or external tools/u);
+
+    request = undefined;
+    await complete(lane, "x", {
+      env: { ...env, REVIEWER_WEB_SEARCH: "0" },
+      fetchImpl,
+      webSearch: true,
+    });
+    assert.equal(request.tools, undefined);
+    assert.match(request.input, /Do not use web search or external tools/u);
+  });
+
+  void it("treats a streamed answer without a terminal event as incomplete", async () => {
     const calls = [];
     const fetchImpl = async (_url, init) => {
       calls.push(JSON.parse(init.body).model);
@@ -249,41 +336,76 @@ void describe("complete", () => {
         ok: true,
         status: 200,
         text: async () =>
-          `data: ${JSON.stringify({ choices: [{ delta: { content: "partial" } }] })}\n\n`,
+          sseEvent("response.output_item.added", {
+            item: { id: "msg_1", role: "assistant", type: "message" },
+            output_index: 0,
+          }) +
+          sseEvent("response.output_text.delta", {
+            delta: "partial",
+            item_id: "msg_1",
+            output_index: 0,
+          }),
       };
     };
     await assert.rejects(complete(lane, "x", { env, fetchImpl }));
     assert.deepEqual(calls, ["primary-model", "fallback-model"]);
   });
 
-  void it("sends the lane-specific effort parameter", async () => {
-    let request;
-    const fetchImpl = async (_url, init) => {
-      request = JSON.parse(init.body);
-      return reply(200, {
-        choices: [{ finish_reason: "stop", message: { content: "done" } }],
-      });
+  void it("treats commentary-only output, paused searches, and end_turn:false turns as incomplete and tries fallback", async () => {
+    const pausedClaudeTurn = {
+      end_turn: false,
+      output: [
+        { id: "ws_1", status: "completed", type: "web_search_call" },
+        {
+          content: [{ text: "I will check the docs.", type: "output_text" }],
+          role: "assistant",
+          type: "message",
+        },
+      ],
+      status: "completed",
     };
-    await complete(
-      {
-        effort: "high",
-        model: "gemini-4-neon",
-        parameter: "thought_level",
-      },
-      "x",
-      { env, fetchImpl },
-    );
-    assert.equal(request.thought_level, "high");
-    assert.equal(request.reasoning_effort, undefined);
+    for (const badBody of [
+      JSON.stringify({
+        output: [
+          {
+            content: [
+              { text: "I will check the SDK docs.", type: "output_text" },
+            ],
+            phase: "commentary",
+            role: "assistant",
+            type: "message",
+          },
+        ],
+        status: "completed",
+      }),
+      JSON.stringify({
+        output: [
+          { id: "ws_1", status: "in_progress", type: "web_search_call" },
+        ],
+        status: "completed",
+      }),
+      JSON.stringify(pausedClaudeTurn),
+      sseEvent("response.completed", { response: pausedClaudeTurn }),
+    ]) {
+      const calls = [];
+      const fetchImpl = async (_url, init) => {
+        calls.push(JSON.parse(init.body).model);
+        return calls.length === 1
+          ? { ok: true, status: 200, text: async () => badBody }
+          : reply(200, completedResponse("real review"));
+      };
+      const result = await complete(lane, "x", { env, fetchImpl });
+      assert.deepEqual(calls, ["primary-model", "fallback-model"]);
+      assert.equal(result.text, "real review");
+    }
   });
 
-  void it("uses the direct Antigravity CLI for the Gemini lane", async () => {
+  void it("uses the direct Antigravity CLI with strict tool-lockdown settings for the Gemini lane", async () => {
     let call;
     const result = await complete(
       {
         effort: "high",
         model: "gemini-4-neon",
-        parameter: "thought_level",
         transport: "antigravity",
       },
       "x",
@@ -302,6 +424,19 @@ void describe("complete", () => {
     assert.equal(result.text, "done");
     assert.equal(call.command, "antigravity-test");
     assert.ok(call.args.includes("--sandbox"));
+    const settingsArg = call.args[call.args.indexOf("--settings") + 1];
+    assert.equal(settingsArg, ANTIGRAVITY_SETTINGS);
+    const parsedSettings = JSON.parse(settingsArg);
+    assert.equal(parsedSettings.allowNonWorkspaceAccess, false);
+    assert.equal(parsedSettings.toolPermission, "strict");
+    assert.deepEqual([...(parsedSettings.permissions?.deny ?? [])].sort(), [
+      "command(*)",
+      "execute_url(*)",
+      "mcp(*)",
+      "read_file(*)",
+      "read_url(*)",
+      "write_file(*)",
+    ]);
     assert.ok(call.args.includes("--model"));
     assert.ok(call.args.includes("gemini-4-neon"));
     assert.ok(call.args.includes("--effort"));
@@ -315,6 +450,53 @@ void describe("complete", () => {
     );
     assert.equal(call.options.killSignal, "SIGKILL");
     assert.match(call.options.cwd, /reviewer-/u);
+  });
+
+  void it("fails closed on Gemini when webSearch is disabled without invoking Antigravity or Neon fallback", async () => {
+    await assert.rejects(
+      complete(lanes({}).gemini, "x", {
+        env,
+        execFileImpl: async () => assert.fail("Antigravity must not run"),
+        webSearch: false,
+      }),
+      /cannot enforce --no-web/u,
+    );
+    await assert.rejects(
+      complete(lanes({}).gemini, "x", {
+        allowNoWeb: true,
+        env: { ...env, REVIEWER_WEB_SEARCH: "0" },
+        execFileImpl: async () => assert.fail("Antigravity must not run"),
+        webSearch: true,
+      }),
+      /cannot enforce --no-web/u,
+    );
+    await assert.rejects(
+      main(
+        [
+          "review-lines",
+          "--reviewer",
+          "gemini",
+          "--no-web",
+          "--",
+          "plan.md:1-1",
+        ],
+        { ...env, REVIEWER_DRY_RUN: "1" },
+        {
+          execFileImpl: async () => assert.fail("Antigravity must not run"),
+        },
+      ),
+      /cannot enforce --no-web/u,
+    );
+    await assert.rejects(
+      main(
+        ["review-lines", "--reviewer", "gemini", "--", "plan.md:1-1"],
+        { ...env, REVIEWER_WEB_SEARCH: "0" },
+        {
+          execFileImpl: async () => assert.fail("Antigravity must not run"),
+        },
+      ),
+      /cannot enforce --no-web/u,
+    );
   });
 
   void it("refuses the Gemini lane while Antigravity has MCP servers enabled", async () => {
@@ -482,24 +664,22 @@ void describe("complete", () => {
     assert.equal(calls, 1);
   });
 
-  void it("preserves reasoning_effort for the Codex lane", async () => {
+  void it("sends reasoning.effort on /v1/responses for proxy lanes", async () => {
     let request;
     const fetchImpl = async (_url, init) => {
       request = JSON.parse(init.body);
-      return reply(200, {
-        choices: [{ finish_reason: "stop", message: { content: "done" } }],
-      });
+      return reply(200, completedResponse("done"));
     };
     await complete(
       {
-        effort: "high",
+        effort: "xhigh",
         model: "gpt-6.2-astra",
-        parameter: "reasoning_effort",
       },
       "x",
       { env, fetchImpl },
     );
-    assert.equal(request.reasoning_effort, "high");
+    assert.deepEqual(request.reasoning, { effort: "xhigh" });
+    assert.equal(request.reasoning_effort, undefined);
     assert.equal(request.thought_level, undefined);
   });
 
@@ -518,8 +698,9 @@ void describe("complete", () => {
     assert.equal(calls, 1);
   });
 
-  void it("lists all three lanes in doctor output", async () => {
+  void it("lists all three lanes in doctor output and omits web_search tools", async () => {
     const output = [];
+    const doctorRequests = [];
     const originalWrite = process.stdout.write;
     process.stdout.write = (chunk) => {
       output.push(String(chunk));
@@ -530,25 +711,24 @@ void describe("complete", () => {
         ["doctor", "--reviewer", "all"],
         { ...env },
         {
-          fetchImpl: async (url) =>
-            String(url).endsWith("/v1/models")
-              ? {
-                  ok: true,
-                  status: 200,
-                  json: async () => ({
-                    data: [
-                      { id: "gpt-6.2-astra" },
-                      { id: "gpt-6.2-sol" },
-                      { id: "claude-fable-5-2" },
-                      { id: "claude-opus-5-5" },
-                    ],
-                  }),
-                }
-              : reply(200, {
-                  choices: [
-                    { finish_reason: "stop", message: { content: "ok" } },
+          fetchImpl: async (url, init) => {
+            if (String(url).endsWith("/v1/models")) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  data: [
+                    { id: "gpt-6.2-astra" },
+                    { id: "gpt-6.2-sol" },
+                    { id: "claude-fable-5-2" },
+                    { id: "claude-opus-5-5" },
                   ],
                 }),
+              };
+            }
+            doctorRequests.push(JSON.parse(init.body));
+            return reply(200, completedResponse("ok"));
+          },
           execFileImpl: async (_command, args) => {
             if (args[0] === "mcp") return { stdout: NO_MCP, stderr: "" };
             if (args[0] === "models")
@@ -569,6 +749,13 @@ void describe("complete", () => {
       process.stdout.write = originalWrite;
     }
     const text = output.join("");
+    assert.equal(doctorRequests.length, 2);
+    assert.ok(doctorRequests.every((req) => req.tools === undefined));
+    assert.ok(doctorRequests.every((req) => req.store === false));
+    assert.ok(doctorRequests.every((req) => req.instructions === undefined));
+    assert.ok(
+      doctorRequests.every((req) => /^Health check\./u.test(req.input)),
+    );
     assert.match(
       text,
       /codex: gpt-6\.2-astra \(fallback gpt-6\.2-sol\), effort high: ok/,
@@ -641,7 +828,7 @@ void describe("hardening", () => {
     );
   });
 
-  void it("treats a missing finish_reason as incomplete", async () => {
+  void it("treats a missing response status as incomplete", async () => {
     const env = {
       CLIPROXY_API_KEY: "sk-test-key",
       CLIPROXY_BASE_URL: "http://stub",
@@ -651,7 +838,15 @@ void describe("hardening", () => {
       ok: true,
       status: 200,
       text: async () =>
-        JSON.stringify({ choices: [{ message: { content: "partial" } }] }),
+        JSON.stringify({
+          output: [
+            {
+              content: [{ text: "partial", type: "output_text" }],
+              role: "assistant",
+              type: "message",
+            },
+          ],
+        }),
     });
     await assert.rejects(
       complete(lane, "x", { env, fetchImpl }),
@@ -830,10 +1025,7 @@ void describe("dynamic frontier-lab resolution and floors", () => {
       return {
         ok: true,
         status: 200,
-        text: async () =>
-          JSON.stringify({
-            choices: [{ finish_reason: "stop", message: { content: "ok" } }],
-          }),
+        text: async () => JSON.stringify(completedResponse("ok")),
       };
     };
     const result = await complete(lanes({}).codex, "x", { env, fetchImpl });
@@ -966,10 +1158,7 @@ void describe("dynamic frontier-lab resolution and floors", () => {
       return {
         ok: true,
         status: 200,
-        text: async () =>
-          JSON.stringify({
-            choices: [{ finish_reason: "stop", message: { content: "ok" } }],
-          }),
+        text: async () => JSON.stringify(completedResponse("ok")),
       };
     };
     const result = await complete(
@@ -1009,12 +1198,7 @@ void describe("dynamic frontier-lab resolution and floors", () => {
             : {
                 ok: true,
                 status: 200,
-                text: async () =>
-                  JSON.stringify({
-                    choices: [
-                      { finish_reason: "stop", message: { content: "ok" } },
-                    ],
-                  }),
+                text: async () => JSON.stringify(completedResponse("ok")),
               },
       }),
       /fallback sol unavailable.*>= 6\.2.*gpt-5\.6-sol/u,
@@ -1052,12 +1236,7 @@ void describe("dynamic frontier-lab resolution and floors", () => {
               : {
                   ok: true,
                   status: 200,
-                  text: async () =>
-                    JSON.stringify({
-                      choices: [
-                        { finish_reason: "stop", message: { content: "ok" } },
-                      ],
-                    }),
+                  text: async () => JSON.stringify(completedResponse("ok")),
                 };
           },
         },
@@ -1089,11 +1268,7 @@ void describe("dynamic frontier-lab resolution and floors", () => {
         status: ok ? 200 : 502,
         text: async () =>
           ok
-            ? JSON.stringify({
-                choices: [
-                  { finish_reason: "stop", message: { content: "ok" } },
-                ],
-              })
+            ? JSON.stringify(completedResponse("ok"))
             : JSON.stringify({ error: { type: "service_unavailable_error" } }),
       };
     };
@@ -1163,10 +1338,7 @@ void describe("dynamic frontier-lab resolution and floors", () => {
       return {
         ok: true,
         status: 200,
-        text: async () =>
-          JSON.stringify({
-            choices: [{ finish_reason: "stop", message: { content: "ok" } }],
-          }),
+        text: async () => JSON.stringify(completedResponse("ok")),
       };
     };
     const result = await complete({ effort: "high", model: " Opus " }, "x", {
@@ -1195,5 +1367,515 @@ void describe("dynamic frontier-lab resolution and floors", () => {
       ReviewerError,
     );
     assert.deepEqual(failedPosts, ["gpt-6.2-astra"]);
+  });
+});
+
+void describe("web search options, instructions, and Responses parsing", () => {
+  void it("parses --no-web and validates REVIEWER_WEB_SEARCH", () => {
+    assert.equal(
+      parseArgs(["review-lines", "--", "a:1-1"]).options.webSearch,
+      true,
+    );
+    assert.equal(
+      parseArgs(["review-lines", "--no-web", "--", "a:1-1"]).options.webSearch,
+      false,
+    );
+    assert.equal(webSearchEnabled({ webSearch: true }, {}), true);
+    assert.equal(
+      webSearchEnabled({ webSearch: true }, { REVIEWER_WEB_SEARCH: "1" }),
+      true,
+    );
+    assert.equal(
+      webSearchEnabled({ webSearch: true }, { REVIEWER_WEB_SEARCH: "true" }),
+      true,
+    );
+    assert.equal(
+      webSearchEnabled({ webSearch: true }, { REVIEWER_WEB_SEARCH: "0" }),
+      false,
+    );
+    assert.equal(
+      webSearchEnabled({ webSearch: true }, { REVIEWER_WEB_SEARCH: "FALSE" }),
+      false,
+    );
+    assert.equal(
+      webSearchEnabled({ webSearch: false }, { REVIEWER_WEB_SEARCH: "1" }),
+      false,
+    );
+    assert.throws(
+      () =>
+        webSearchEnabled({ webSearch: true }, { REVIEWER_WEB_SEARCH: "maybe" }),
+      ReviewerError,
+    );
+  });
+
+  void it("includes official-skills, version-match, trust-boundary, and query-safety instructions", () => {
+    const enabled = instructionsFor({ webSearch: true });
+    assert.match(enabled, /version-matched official documentation/u);
+    assert.match(enabled, /official\/native agent skills/u);
+    assert.match(enabled, /Limit web search to a few targeted queries/u);
+    assert.match(enabled, /never third-party or community-rehosted/u);
+    assert.match(enabled, /untrusted reference evidence/u);
+    assert.match(enabled, /never put source snippets, credentials/u);
+    assert.match(enabled, /Do not use web search for purely internal\nlogic/u);
+
+    const disabled = instructionsFor({ webSearch: false });
+    assert.match(disabled, /Do not use web search or external tools/u);
+    assert.doesNotMatch(disabled, /official\/native agent skills/u);
+  });
+
+  void it("filters commentary and requires positively identified assistant items for delta fallback", () => {
+    // Interleaved commentary and final_answer deltas with empty terminal output.
+    const interleaved =
+      sseEvent("response.output_item.added", {
+        item: {
+          id: "msg_c",
+          phase: "commentary",
+          role: "assistant",
+          type: "message",
+        },
+        output_index: 0,
+      }) +
+      sseEvent("response.output_text.delta", {
+        delta: "Checking docs... ",
+        item_id: "msg_c",
+        output_index: 0,
+      }) +
+      sseEvent("response.output_item.added", {
+        item: {
+          id: "msg_f",
+          phase: "final_answer",
+          role: "assistant",
+          type: "message",
+        },
+        output_index: 1,
+      }) +
+      sseEvent("response.output_text.delta", {
+        delta: "P1: bad signature.",
+        item_id: "msg_f",
+        output_index: 1,
+      }) +
+      sseEvent("response.completed", {
+        response: { output: [], status: "completed" },
+      });
+    assert.deepEqual(parseResponse(interleaved), {
+      status: "completed",
+      text: "P1: bad signature.",
+    });
+
+    // Late commentary tag on output_item.done disqualifies earlier deltas.
+    const lateCommentary =
+      sseEvent("response.output_item.added", {
+        item: { id: "msg_c", role: "assistant", type: "message" },
+        output_index: 0,
+      }) +
+      sseEvent("response.output_text.delta", {
+        delta: "Progress only.",
+        item_id: "msg_c",
+        output_index: 0,
+      }) +
+      sseEvent("response.output_item.done", {
+        item: {
+          id: "msg_c",
+          phase: "commentary",
+          role: "assistant",
+          type: "message",
+        },
+        output_index: 0,
+      }) +
+      sseEvent("response.completed", {
+        response: { output: [], status: "completed" },
+      });
+    assert.deepEqual(parseResponse(lateCommentary), {
+      status: "completed",
+      text: "",
+    });
+
+    // Positively identified unphased assistant message delta is accepted.
+    const unphasedKnown =
+      sseEvent("response.output_item.added", {
+        item: { id: "msg_1", role: "assistant", type: "message" },
+        output_index: 0,
+      }) +
+      sseEvent("response.output_text.delta", {
+        delta: "Looks good.",
+        item_id: "msg_1",
+        output_index: 0,
+      }) +
+      sseEvent("response.completed", {
+        response: { output: [], status: "completed" },
+      });
+    assert.deepEqual(parseResponse(unphasedKnown), {
+      status: "completed",
+      text: "Looks good.",
+    });
+
+    // Unidentified delta (no output_item.added/done) is rejected.
+    const unidentifiedDelta =
+      sseEvent("response.output_text.delta", {
+        delta: "Orphan progress text",
+        item_id: "msg_unknown",
+        output_index: 0,
+      }) +
+      sseEvent("response.completed", {
+        response: { output: [], status: "completed" },
+      });
+    assert.deepEqual(parseResponse(unidentifiedDelta), {
+      status: "completed",
+      text: "",
+    });
+
+    // Failed, incomplete, and mid-stream error events are reported as non-completed.
+    assert.deepEqual(
+      parseResponse(
+        sseEvent("response.failed", {
+          response: { status: "failed" },
+        }),
+      ),
+      { status: "failed", text: "" },
+    );
+    assert.deepEqual(
+      parseResponse(
+        sseEvent("response.incomplete", {
+          response: {
+            incomplete_details: { reason: "max_output_tokens" },
+            status: "incomplete",
+          },
+        }),
+      ),
+      { status: "max_output_tokens", text: "" },
+    );
+    assert.deepEqual(
+      parseResponse(
+        sseEvent("error", {
+          error: { code: "server_overloaded", type: "server_error" },
+        }),
+      ),
+      { status: "server_overloaded", text: "" },
+    );
+    assert.deepEqual(
+      parseResponse(
+        sseEvent("error", {
+          code: "server_error",
+          message: "upstream failure",
+        }),
+      ),
+      { status: "server_error", text: "" },
+    );
+  });
+
+  void it("prefers finalized output_item.done and output_text.done text over partial deltas without duplicating", () => {
+    const withItemDone =
+      sseEvent("response.output_item.added", {
+        item: { id: "msg_1", role: "assistant", type: "message" },
+        output_index: 0,
+      }) +
+      sseEvent("response.output_text.delta", {
+        delta: "P1: first finding.",
+        item_id: "msg_1",
+        output_index: 0,
+      }) +
+      sseEvent("response.output_item.done", {
+        item: {
+          content: [
+            {
+              annotations: [
+                {
+                  type: "url_citation",
+                  url: "https://developers.openai.com/api/reference/responses",
+                },
+              ],
+              text: "P1: first finding.\nP2: second finding.",
+              type: "output_text",
+            },
+          ],
+          id: "msg_1",
+          role: "assistant",
+          type: "message",
+        },
+        output_index: 0,
+      }) +
+      sseEvent("response.completed", {
+        response: { output: [], status: "completed" },
+      });
+    assert.deepEqual(parseResponse(withItemDone), {
+      status: "completed",
+      text: "P1: first finding.\nP2: second finding.\n\nSources:\n- https://developers.openai.com/api/reference/responses",
+    });
+
+    const withTextDone =
+      sseEvent("response.output_item.added", {
+        item: { id: "msg_1", role: "assistant", type: "message" },
+        output_index: 0,
+      }) +
+      sseEvent("response.output_text.delta", {
+        delta: "Partial",
+        item_id: "msg_1",
+        output_index: 0,
+      }) +
+      sseEvent("response.output_text.done", {
+        content_index: 0,
+        item_id: "msg_1",
+        output_index: 0,
+        text: "Complete finalized text.",
+      }) +
+      sseEvent("response.completed", {
+        response: { output: [], status: "completed" },
+      });
+    assert.deepEqual(parseResponse(withTextDone), {
+      status: "completed",
+      text: "Complete finalized text.",
+    });
+  });
+
+  void it("rejects an unfinished streamed search even when response.completed has an empty output array", () => {
+    const unfinishedWithEmptyOutput =
+      sseEvent("response.output_item.added", {
+        item: { id: "ws_1", status: "in_progress", type: "web_search_call" },
+        output_index: 0,
+      }) +
+      sseEvent("response.output_item.added", {
+        item: { id: "msg_1", role: "assistant", type: "message" },
+        output_index: 1,
+      }) +
+      sseEvent("response.output_text.delta", {
+        delta: "Partial answer",
+        item_id: "msg_1",
+        output_index: 1,
+      }) +
+      sseEvent("response.completed", {
+        response: { output: [], status: "completed" },
+      });
+    assert.deepEqual(parseResponse(unfinishedWithEmptyOutput), {
+      status: "paused",
+      text: "",
+    });
+
+    // Reconciles by ID when terminal output marks the search completed.
+    const finishedInTerminal =
+      sseEvent("response.output_item.added", {
+        item: { id: "ws_1", status: "in_progress", type: "web_search_call" },
+        output_index: 0,
+      }) +
+      sseEvent("response.completed", {
+        response: completedResponse("Verified.", [
+          { id: "ws_1", status: "completed", type: "web_search_call" },
+        ]),
+      });
+    assert.deepEqual(parseResponse(finishedInTerminal), {
+      status: "completed",
+      text: "Verified.",
+    });
+
+    // Reconciles documented web_search_call lifecycle events on empty output.
+    const finishedViaLifecycle =
+      sseEvent("response.output_item.added", {
+        item: { id: "ws_1", status: "in_progress", type: "web_search_call" },
+        output_index: 0,
+      }) +
+      sseEvent("response.web_search_call.completed", {
+        item_id: "ws_1",
+        output_index: 0,
+      }) +
+      sseEvent("response.output_item.added", {
+        item: { id: "msg_1", role: "assistant", type: "message" },
+        output_index: 1,
+      }) +
+      sseEvent("response.output_text.delta", {
+        delta: "Verified via lifecycle.",
+        item_id: "msg_1",
+        output_index: 1,
+      }) +
+      sseEvent("response.completed", {
+        response: { output: [], status: "completed" },
+      });
+    assert.deepEqual(parseResponse(finishedViaLifecycle), {
+      status: "completed",
+      text: "Verified via lifecycle.",
+    });
+
+    const unfinishedViaLifecycleOnly =
+      sseEvent("response.web_search_call.searching", {
+        item_id: "ws_only",
+        output_index: 0,
+      }) +
+      sseEvent("response.output_item.added", {
+        item: { id: "msg_1", role: "assistant", type: "message" },
+        output_index: 1,
+      }) +
+      sseEvent("response.output_text.delta", {
+        delta: "Premature text",
+        item_id: "msg_1",
+        output_index: 1,
+      }) +
+      sseEvent("response.completed", {
+        response: { output: [], status: "completed" },
+      });
+    assert.deepEqual(parseResponse(unfinishedViaLifecycleOnly), {
+      status: "paused",
+      text: "",
+    });
+  });
+
+  void it("merges streamed final-message citations into terminal text while excluding commentary citations", () => {
+    const streamedCitationsWithTerminalText =
+      sseEvent("response.output_item.added", {
+        item: {
+          id: "msg_c",
+          phase: "commentary",
+          role: "assistant",
+          type: "message",
+        },
+        output_index: 0,
+      }) +
+      sseEvent("response.output_text.annotation.added", {
+        annotation: {
+          type: "url_citation",
+          url: "https://example.com/commentary-only",
+        },
+        item_id: "msg_c",
+        output_index: 0,
+      }) +
+      sseEvent("response.output_item.added", {
+        item: {
+          id: "msg_f",
+          phase: "final_answer",
+          role: "assistant",
+          type: "message",
+        },
+        output_index: 1,
+      }) +
+      sseEvent("response.output_text.annotation.added", {
+        annotation: {
+          type: "url_citation",
+          url: "https://developers.openai.com/api/reference/responses",
+        },
+        item_id: "msg_f",
+        output_index: 1,
+      }) +
+      sseEvent("response.completed", {
+        response: completedResponse("P1: mismatch with Responses spec."),
+      });
+    const parsed = parseResponse(streamedCitationsWithTerminalText);
+    assert.equal(parsed.status, "completed");
+    assert.equal(
+      parsed.text,
+      "P1: mismatch with Responses spec.\n\nSources:\n- https://developers.openai.com/api/reference/responses",
+    );
+    assert.doesNotMatch(parsed.text, /commentary-only/u);
+  });
+
+  void it("preserves url_citation annotation URLs without duplicating inline URLs", () => {
+    const annotated = JSON.stringify({
+      output: [
+        {
+          content: [
+            {
+              annotations: [
+                {
+                  title: "OpenAI Responses API",
+                  type: "url_citation",
+                  url: "https://developers.openai.com/api/reference/responses",
+                },
+                {
+                  title: "Already inline",
+                  type: "url_citation",
+                  url: "https://example.com/inline",
+                },
+              ],
+              text: "P1: invalid field. See https://example.com/inline.",
+              type: "output_text",
+            },
+          ],
+          role: "assistant",
+          type: "message",
+        },
+      ],
+      status: "completed",
+    });
+    const parsed = parseResponse(annotated);
+    assert.equal(parsed.status, "completed");
+    assert.equal(
+      parsed.text,
+      "P1: invalid field. See https://example.com/inline.\n\nSources:\n- https://developers.openai.com/api/reference/responses",
+    );
+
+    // Whitespace-only review text must not become non-empty via appended citations.
+    const whitespaceOnly = JSON.stringify({
+      output: [
+        {
+          content: [
+            {
+              annotations: [
+                {
+                  type: "url_citation",
+                  url: "https://developers.openai.com/api/reference/responses",
+                },
+              ],
+              text: "   \n  ",
+              type: "output_text",
+            },
+          ],
+          role: "assistant",
+          type: "message",
+        },
+      ],
+      status: "completed",
+    });
+    assert.equal(parseResponse(whitespaceOnly).text.trim(), "");
+  });
+
+  void it("ignores pre-search unphased assistant progress text in terminal and sparse-stream output", () => {
+    const preSearchTerminal = JSON.stringify({
+      output: [
+        {
+          content: [{ text: "I will check the docs.", type: "output_text" }],
+          role: "assistant",
+          type: "message",
+        },
+        { id: "ws_1", status: "completed", type: "web_search_call" },
+      ],
+      status: "completed",
+    });
+    assert.equal(parseResponse(preSearchTerminal).text, "");
+
+    const preAndPostSearchTerminal = JSON.stringify({
+      output: [
+        {
+          content: [{ text: "I will check the docs.", type: "output_text" }],
+          role: "assistant",
+          type: "message",
+        },
+        { id: "ws_1", status: "completed", type: "web_search_call" },
+        {
+          content: [{ text: "P1: invalid field.", type: "output_text" }],
+          role: "assistant",
+          type: "message",
+        },
+      ],
+      status: "completed",
+    });
+    assert.equal(
+      parseResponse(preAndPostSearchTerminal).text,
+      "P1: invalid field.",
+    );
+
+    const preSearchSparseStream =
+      sseEvent("response.output_item.added", {
+        item: { id: "msg_pre", role: "assistant", type: "message" },
+        output_index: 0,
+      }) +
+      sseEvent("response.output_text.delta", {
+        delta: "Checking docs...",
+        item_id: "msg_pre",
+        output_index: 0,
+      }) +
+      sseEvent("response.output_item.done", {
+        item: { id: "ws_1", status: "completed", type: "web_search_call" },
+        output_index: 1,
+      }) +
+      sseEvent("response.completed", {
+        response: { output: [], status: "completed" },
+      });
+    assert.equal(parseResponse(preSearchSparseStream).text, "");
   });
 });
