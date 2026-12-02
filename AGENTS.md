@@ -68,22 +68,15 @@ go build -o test-output ./cmd/server && rm test-output # Verify compile (REQUIRE
 - Use `scripts/reviewer.sh review-files --worktree -- <paths...>` for explicit
   task-scoped diffs and `review-lines -- <file:start-end>` for exact snippets.
   Never invoke a reviewer over the whole dirty checkout.
-- `scripts/reviewer.sh` is a shim for the shared reviewer in opencodex-ops
-  (`~/opencodex/bin/codex-reviewer`). Model pins live only in
-  `~/opencodex/lib/reviewer/reviewer-models.env`; change them there, never here.
-  `scripts/reviewer.sh doctor --reviewer all` prints the pinned values.
-- Codex reviews prefer the pinned Astra model on the pooled CLIProxyAPI route
-  and fall back to the pinned Sol model; Claude reviews default to the pinned
-  Opus model. Both lanes use fixed high effort.
-- The wrapper uses temporary path-scoped workspaces, removes direct API-key
-  billing fallbacks, and starts no MCP servers. Use GPT-6 Astra for reviews, per the user
-  preference recorded on 2026-09-07.
+- `scripts/reviewer.sh` runs `scripts/reviewer.mjs`, which sends only the
+  requested files or line ranges, as text, to the local CLIProxyAPI (the Gemini
+  lane uses the Antigravity CLI). Model pins, fallbacks and overrides are in its
+  header; `scripts/reviewer.sh doctor --reviewer all` checks every lane.
 - For non-trivial changes, review the completed plan once before implementation
   and the complete task diff once after focused verification. In a dirty
   checkout, pass only exact task paths.
-- Reviewer tests live with the master in opencodex-ops
-  (`~/opencodex/tests/reviewer/`); this repository only carries the shim. Use `scripts/reviewer.sh doctor --reviewer all` and
-  `REVIEWER_DRY_RUN=1` for prerequisite and command-resolution diagnostics.
+- Reviewer tests: `node --test scripts/reviewer.test.mjs`. Use
+  `REVIEWER_DRY_RUN=1` to print what would be sent without sending it.
 - `CLAUDE.md` includes this file through `@AGENTS.md`; keep that import intact.
 
 ## Agent skills
@@ -102,14 +95,13 @@ This repo uses a single-context domain-doc layout. See `docs/agents/domain.md`.
 LaunchAgent `com.refermate.cliproxyapi`. **Never `cp` a new build over that path.**
 launchd pins the adhoc-signed binary's content hash at load; a replaced file
 gets SIGKILLed on every relaunch (`OS_REASON_CODESIGNING`, exit -9) and the
-whole Codex/T3 chain returns `502 Provider unreachable` from port 10100.
+whole Codex/T3 chain fails.
 
-Deploy with the script in the opencodex repo, which signs with the Apple
-Development identity, boots the agent out and back in, verifies 8317, and
-rolls back on failure:
+Deploy with `scripts/deploy-local.sh`, which signs with the Apple Development
+identity, boots the agent out and back in, verifies 8317, and rolls back on
+failure:
 
     go build -o ~/cli-proxy-api/build/cli-proxy-api-<tag> ./cmd/server
-    codex-cliproxy-deploy ~/cli-proxy-api/build/cli-proxy-api-<tag>
+    scripts/deploy-local.sh ~/cli-proxy-api/build/cli-proxy-api-<tag>
 
-If it ever happens anyway, `com.refermate.codex-chain` re-bootstraps
-the agent within 60s. Full write-up: `~/opencodex/LESSONS.md`.
+If it ever happens anyway, rerun `scripts/deploy-local.sh` with the same build.

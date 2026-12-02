@@ -1,13 +1,8 @@
 #!/usr/bin/env bash
-# Thin shim. The reviewer and its model pins live in opencodex-ops:
-#   ~/opencodex/bin/codex-reviewer and ~/opencodex/lib/reviewer/reviewer-models.env
-# Change models there, not here. This file only sets this repository's defaults;
-# anything already set in the environment wins.
+# Cross-agent reviewer. Calls models through the local CLIProxyAPI directly
+# (scripts/reviewer.mjs); the model receives only the requested files or line
+# ranges, as text, with no tools or MCP servers. See the header of
+# scripts/reviewer.mjs for commands, model pins and environment overrides.
+# Use --reviewer gemini for Google Gemini 4 Neon through the Antigravity CLI.
 set -euo pipefail
-export REVIEWER_DEFAULT_CLAUDE_ROLE="${REVIEWER_DEFAULT_CLAUDE_ROLE:-opus}"
-reviewer="${CODEX_REVIEWER_BIN:-codex-reviewer}"
-if ! command -v "$reviewer" >/dev/null 2>&1; then
-  echo "Reviewer not installed: $reviewer is not on PATH (install opencodex-ops)." >&2
-  exit 2
-fi
-exec "$reviewer" "$@"
+exec node "$(dirname "$0")/reviewer.mjs" "$@"
