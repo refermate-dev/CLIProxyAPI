@@ -16,11 +16,13 @@ import { after, before, describe, it } from "node:test";
 
 import {
   complete,
+  FAMILIES,
   filesMaterial,
   lanes,
   linesMaterial,
   main,
   MAX_ARGV_PROMPT_BYTES,
+  pickNewestForFamily,
   ReviewerError,
 } from "./reviewer.mjs";
 
@@ -125,7 +127,7 @@ void describe("lanes", () => {
     assert.deepEqual(lanes({}).gemini, {
       effort: "high",
       fallback: "",
-      model: "gemini-4-neon",
+      model: "neon",
       parameter: "thought_level",
       transport: "antigravity",
     });
@@ -135,7 +137,7 @@ void describe("lanes", () => {
     );
     assert.equal(lanes({ GEMINI_REVIEWER_EFFORT: "low" }).gemini.effort, "low");
     assert.equal(
-      lanes({ GEMINI_REVIEWER_MODEL: "custom-gemini" }).gemini.model,
+      lanes({ GEMINI_REVIEWER_MODEL: " custom-gemini " }).gemini.model,
       "custom-gemini",
     );
     assert.throws(
@@ -148,7 +150,7 @@ void describe("lanes", () => {
     );
   });
 
-  void it("falls back to the newest Sol and the newest Opus; Gemini Neon has none", () => {
+  void it("defaults all three Frontier Lab lanes to dynamic latest families and supports 'none' fallback opt-out", () => {
     const all = lanes({});
     assert.deepEqual(
       Object.fromEntries(
@@ -158,14 +160,22 @@ void describe("lanes", () => {
         ]),
       ),
       {
-        claude: ["claude-fable-5-2", "opus"],
-        codex: ["gpt-6.2-astra", "sol"],
-        gemini: ["gemini-4-neon", ""],
+        claude: ["fable", "opus"],
+        codex: ["astra", "sol"],
+        gemini: ["neon", ""],
       },
     );
     assert.equal(
-      lanes({ CODEX_REVIEWER_MODEL_FALLBACK: "gpt-x" }).codex.fallback,
-      "gpt-x",
+      lanes({ CODEX_REVIEWER_MODEL_FALLBACK: " gpt-6.3-sol " }).codex.fallback,
+      "gpt-6.3-sol",
+    );
+    assert.equal(
+      lanes({ CODEX_REVIEWER_MODEL_FALLBACK: "none" }).codex.fallback,
+      "",
+    );
+    assert.equal(
+      lanes({ CLAUDE_REVIEWER_MODEL_FALLBACK: " NONE " }).claude.fallback,
+      "",
     );
   });
 });
@@ -371,6 +381,8 @@ void describe("complete", () => {
             fetchImpl: async () => assert.fail("no HTTP request"),
             execFileImpl: async (_command, args) => {
               if (args[0] === "mcp") return { stdout: NO_MCP, stderr: "" };
+              if (args[0] === "models")
+                return { stdout: "gemini-4-neon (default)\n", stderr: "" };
               models.push(args[args.indexOf("--model") + 1]);
               return outcome();
             },
@@ -465,25 +477,48 @@ void describe("complete", () => {
         ["doctor", "--reviewer", "all"],
         { ...env },
         {
-          fetchImpl: async () =>
-            reply(200, {
-              choices: [{ finish_reason: "stop", message: { content: "ok" } }],
-            }),
-          execFileImpl: async (_command, args) =>
-            args[0] === "mcp"
-              ? { stdout: NO_MCP, stderr: "" }
-              : {
-                  stdout: JSON.stringify({ status: "SUCCESS", response: "ok" }),
-                  stderr: "",
-                },
+          fetchImpl: async (url) =>
+            String(url).endsWith("/v1/models")
+              ? {
+                  ok: true,
+                  status: 200,
+                  json: async () => ({
+                    data: [
+                      { id: "gpt-6.2-astra" },
+                      { id: "gpt-6.2-sol" },
+                      { id: "claude-fable-5-2" },
+                      { id: "claude-opus-5-5" },
+                    ],
+                  }),
+                }
+              : reply(200, {
+                  choices: [
+                    { finish_reason: "stop", message: { content: "ok" } },
+                  ],
+                }),
+          execFileImpl: async (_command, args) => {
+            if (args[0] === "mcp") return { stdout: NO_MCP, stderr: "" };
+            if (args[0] === "models")
+              return { stdout: "  gemini-4-neon  (default)\n", stderr: "" };
+            return {
+              stdout: JSON.stringify({ status: "SUCCESS", response: "ok" }),
+              stderr: "",
+            };
+          },
         },
       );
     } finally {
       process.stdout.write = originalWrite;
     }
     const text = output.join("");
-    assert.match(text, /codex: .*effort high: ok/);
-    assert.match(text, /claude: .*effort high: ok/);
+    assert.match(
+      text,
+      /codex: gpt-6\.2-astra \(fallback gpt-6\.2-sol\), effort high: ok/,
+    );
+    assert.match(
+      text,
+      /claude: claude-fable-5-2 \(fallback claude-opus-5-5\), effort high: ok/,
+    );
     assert.match(text, /gemini: gemini-4-neon, effort high: ok/);
   });
 
@@ -593,78 +628,237 @@ void describe("hardening", () => {
   });
 });
 
-void describe("fallback families", () => {
+void describe("dynamic frontier-lab resolution and floors", () => {
   const env = {
     CLIPROXY_API_KEY: "sk-test-key",
     CLIPROXY_BASE_URL: "http://stub",
   };
-  const resolve = async (fallback, ids) => {
-    const calls = [];
+
+  void it("picks the newest release for each of the five families and enforces minimum floors", () => {
+    assert.deepEqual(Object.keys(FAMILIES).sort(), [
+      "astra",
+      "fable",
+      "neon",
+      "opus",
+      "sol",
+    ]);
+    assert.equal(
+      pickNewestForFamily("astra", [
+        "gpt-6-astra",
+        "gpt-6.2-astra",
+        "gpt-6.3-astra",
+        "developer/gpt-9-astra",
+      ]),
+      "gpt-6.3-astra",
+    );
+    assert.equal(
+      pickNewestForFamily("sol", [
+        "gpt-5.6-sol",
+        "gpt-6.1-sol",
+        "gpt-6.2-sol",
+        "gpt-6.10-sol",
+        "gpt-6.2-astra",
+      ]),
+      "gpt-6.10-sol",
+    );
+    assert.equal(
+      pickNewestForFamily("fable", [
+        "claude-fable-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-fable-5-3-20261201",
+      ]),
+      "claude-fable-5-3-20261201",
+    );
+    assert.equal(
+      pickNewestForFamily("opus", [
+        "claude-opus-4-20250514",
+        "claude-opus-5-5-20260922",
+        "claude-opus-5-5",
+        "claude-opus-5-2026",
+      ]),
+      "claude-opus-5-5",
+    );
+    assert.equal(
+      pickNewestForFamily("opus", [
+        "claude-opus-5-5-20260922",
+        "claude-opus-5-5-20261001",
+      ]),
+      "claude-opus-5-5-20261001",
+    );
+    assert.equal(
+      pickNewestForFamily("neon", [
+        "gemini-3.5-neon",
+        "gemini-4-neon",
+        "gemini-4.5-neon",
+        "gemini-5-carbon",
+      ]),
+      "gemini-4.5-neon",
+    );
+    assert.equal(
+      pickNewestForFamily("neon", ["gemini-4-neon"]),
+      "gemini-4-neon",
+    );
+  });
+
+  void it("refuses to silently downgrade below the minimum floor during proxy flaps", async () => {
+    const posts = [];
+    let modelListFetches = 0;
     const fetchImpl = async (url, init) => {
-      if (String(url).endsWith("/v1/models"))
+      if (String(url).endsWith("/v1/models")) {
+        modelListFetches += 1;
         return {
           ok: true,
           status: 200,
-          json: async () => ({ data: ids.map((id) => ({ id })) }),
+          json: async () => ({
+            data: [
+              { id: "gpt-6-astra" },
+              { id: "gpt-5.6-sol" },
+              { id: "gpt-6.1-sol" },
+            ],
+          }),
         };
-      calls.push(JSON.parse(init.body).model);
-      const finish = calls.length === 1 ? "length" : "stop";
+      }
+      posts.push(JSON.parse(init.body).model);
+      return { ok: true, status: 200, text: async () => "{}" };
+    };
+    await assert.rejects(
+      complete(lanes({}).codex, "x", { env, fetchImpl }),
+      (error) => {
+        assert.ok(error instanceof ReviewerError);
+        assert.equal(error.code, 3);
+        assert.match(error.message, /astra.*>= 6\.2.*gpt-6-astra/u);
+        assert.match(error.message, /sol.*>= 6\.2.*gpt-6\.1-sol/u);
+        return true;
+      },
+    );
+    assert.equal(modelListFetches, 1);
+    assert.deepEqual(posts, []);
+  });
+
+  void it("falls back to sol >= 6.2 when astra is missing above floor, using one shared /v1/models fetch", async () => {
+    const posts = [];
+    let modelListFetches = 0;
+    const fetchImpl = async (url, init) => {
+      if (String(url).endsWith("/v1/models")) {
+        modelListFetches += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ id: "gpt-6-astra" }, { id: "gpt-6.2-sol" }],
+          }),
+        };
+      }
+      posts.push(JSON.parse(init.body).model);
       return {
         ok: true,
         status: 200,
         text: async () =>
           JSON.stringify({
-            choices: [{ finish_reason: finish, message: { content: "done" } }],
+            choices: [{ finish_reason: "stop", message: { content: "ok" } }],
           }),
       };
     };
-    const lane = { effort: "high", fallback, model: "primary-model" };
-    const result = await complete(lane, "x", { env, fetchImpl });
-    assert.deepEqual(calls, ["primary-model", result.model]);
-    return result.model;
-  };
+    const result = await complete(lanes({}).codex, "x", { env, fetchImpl });
+    assert.equal(result.model, "gpt-6.2-sol");
+    assert.equal(modelListFetches, 1);
+    assert.deepEqual(posts, ["gpt-6.2-sol"]);
+  });
 
-  void it("resolves opus to the newest Opus, ranking snapshots by version", async () => {
-    assert.equal(
-      await resolve("opus", [
-        "claude-opus-4-20250514",
-        "claude-opus-5-5",
-        "claude-opus-5",
-        "bright/claude-opus-9",
-      ]),
-      "claude-opus-5-5",
+  void it("resolves Gemini Neon dynamically from `antigravity models` table/ANSI output and enforces floor >= 4", async () => {
+    const usedModels = [];
+    const result = await complete(lanes({}).gemini, "x", {
+      env: { ...env, GEMINI_REVIEWER_COMMAND: "antigravity-test" },
+      execFileImpl: async (_command, args) => {
+        if (args[0] === "mcp") return { stdout: NO_MCP, stderr: "" };
+        if (args[0] === "models") {
+          return {
+            stdout:
+              "\u001b[1mMODEL\u001b[0m | STATUS\n" +
+              "gemini-4-neon (default) | available\n" +
+              "gemini-4.5-neon | available\n" +
+              "gemini-5-carbon | available\n",
+            stderr: "",
+          };
+        }
+        usedModels.push(args[args.indexOf("--model") + 1]);
+        return {
+          stdout: JSON.stringify({ status: "SUCCESS", response: "ok" }),
+          stderr: "",
+        };
+      },
+    });
+    assert.equal(result.model, "gemini-4.5-neon");
+    assert.deepEqual(usedModels, ["gemini-4.5-neon"]);
+
+    const downgradedModels = [];
+    await assert.rejects(
+      complete(lanes({}).gemini, "x", {
+        env: { ...env, GEMINI_REVIEWER_COMMAND: "antigravity-test" },
+        execFileImpl: async (_command, args) => {
+          if (args[0] === "mcp") return { stdout: NO_MCP, stderr: "" };
+          if (args[0] === "models")
+            return { stdout: "gemini-3.5-neon\n", stderr: "" };
+          downgradedModels.push(args[args.indexOf("--model") + 1]);
+          return {
+            stdout: JSON.stringify({ status: "SUCCESS", response: "ok" }),
+            stderr: "",
+          };
+        },
+      }),
+      /neon.*>= 4.*gemini-3\.5-neon/u,
     );
-    assert.equal(
-      await resolve("opus", ["claude-opus-5-1", "claude-opus-5-2-20250514"]),
-      "claude-opus-5-2-20250514",
+    assert.deepEqual(downgradedModels, []);
+  });
+
+  void it("rejects below-floor concrete overrides and cross-transport families", async () => {
+    const fetchImpl = async () => assert.fail("no HTTP request");
+    await assert.rejects(
+      complete({ effort: "high", fallback: "", model: "gpt-5.6-sol" }, "x", {
+        env,
+        fetchImpl,
+      }),
+      /below the minimum floor 6\.2 for "sol"/u,
     );
-    assert.equal(
-      await resolve("opus", ["claude-opus-5-1001-20250514", "claude-opus-6"]),
-      "claude-opus-6",
+    await assert.rejects(
+      complete({ effort: "high", fallback: "", model: "neon" }, "x", {
+        env,
+        fetchImpl,
+      }),
+      /"neon" is an antigravity family, not a proxy model/u,
+    );
+    await assert.rejects(
+      complete(
+        {
+          effort: "high",
+          fallback: "",
+          model: "sol",
+          transport: "antigravity",
+        },
+        "x",
+        {
+          env,
+          execFileImpl: async (_command, args) => {
+            if (args[0] === "mcp") return { stdout: NO_MCP, stderr: "" };
+            assert.fail("no CLI call");
+          },
+        },
+      ),
+      /"sol" is a proxy family, not an Antigravity model/u,
     );
   });
 
-  void it("prefers the latest snapshot and the undated alias whatever the order", async () => {
-    for (const ids of [
-      ["claude-opus-5-2-20250514", "claude-opus-5-2-20251001"],
-      ["claude-opus-5-2-20251001", "claude-opus-5-2-20250514"],
-    ])
-      assert.equal(await resolve("opus", ids), "claude-opus-5-2-20251001");
-    assert.equal(
-      await resolve("opus", ["claude-opus-5-5-20260922", "claude-opus-5-5"]),
-      "claude-opus-5-5",
-    );
-  });
-
-  void it("never sends the prompt twice to the same resolved model", async () => {
+  void it("never sends the prompt twice when primary equals resolved fallback", async () => {
     const posts = [];
     const fetchImpl = async (url, init) => {
-      if (String(url).endsWith("/v1/models"))
+      if (String(url).endsWith("/v1/models")) {
         return {
           ok: true,
           status: 200,
           json: async () => ({ data: [{ id: "gpt-6.2-sol" }] }),
         };
+      }
       posts.push(JSON.parse(init.body).model);
       return { ok: false, status: 500, text: async () => "{}" };
     };
@@ -678,23 +872,74 @@ void describe("fallback families", () => {
     assert.deepEqual(posts, ["gpt-6.2-sol"]);
   });
 
-  void it("refuses a redirected model list and reports the lookup", async () => {
-    let listing;
-    const fetchImpl = async (url, init) => {
+  void it("retries transient /v1/models 5xx once and reports catalog timeouts cleanly", async () => {
+    let modelAttempts = 0;
+    const fetchImpl = async (url) => {
       if (String(url).endsWith("/v1/models")) {
-        listing = init;
-        throw new TypeError("redirect mode is set to error");
+        modelAttempts += 1;
+        if (modelAttempts === 1) return { ok: false, status: 502 };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ data: [{ id: "gpt-6.2-astra" }] }),
+        };
       }
-      return { ok: false, status: 500, text: async () => "{}" };
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [{ finish_reason: "stop", message: { content: "ok" } }],
+          }),
+      };
     };
-    await assert.rejects(
-      complete({ effort: "high", fallback: "sol", model: "a" }, "x", {
-        env,
-        fetchImpl,
-      }),
-      /could not list models to resolve "sol"/u,
+    const result = await complete(
+      { effort: "high", fallback: "", model: "astra" },
+      "x",
+      { env, fetchImpl },
     );
-    assert.equal(listing.redirect, "error");
+    assert.equal(result.model, "gpt-6.2-astra");
+    assert.equal(modelAttempts, 2);
+
+    await assert.rejects(
+      complete({ effort: "high", fallback: "", model: "astra" }, "x", {
+        catalogTimeoutMs: 25,
+        env,
+        fetchImpl: async () => {
+          const error = new Error("aborted");
+          error.name = "TimeoutError";
+          throw error;
+        },
+      }),
+      /listing models timed out after 25 ms/u,
+    );
+  });
+
+  void it("fails doctor loudly when a lane's configured fallback cannot be resolved", async () => {
+    await assert.rejects(
+      main(["doctor", "--reviewer", "codex"], env, {
+        fetchImpl: async (url) =>
+          String(url).endsWith("/v1/models")
+            ? {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  data: [{ id: "gpt-6.2-astra" }, { id: "gpt-5.6-sol" }],
+                }),
+              }
+            : {
+                ok: true,
+                status: 200,
+                text: async () =>
+                  JSON.stringify({
+                    choices: [
+                      { finish_reason: "stop", message: { content: "ok" } },
+                    ],
+                  }),
+              },
+      }),
+      /fallback sol unavailable.*>= 6\.2.*gpt-5\.6-sol/u,
+    );
   });
 
   void it("logs no proxy error text that could quote the prompt", async () => {
@@ -746,34 +991,96 @@ void describe("fallback families", () => {
     assert.doesNotMatch(written.join(""), /SENTINEL/u);
   });
 
-  void it("treats a stalled model list as a lookup failure, not a review timeout", async () => {
-    const fetchImpl = async (url) => {
-      if (String(url).endsWith("/v1/models"))
+  void it("falls back to resolved sol after a resolved astra request fails, and fails loudly naming both without leaking the prompt", async () => {
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      if (String(url).endsWith("/v1/models")) {
         return {
           ok: true,
           status: 200,
-          json: async () => {
-            const error = new Error("aborted");
-            error.name = "TimeoutError";
-            throw error;
-          },
+          json: async () => ({
+            data: [{ id: "gpt-6.2-astra" }, { id: "gpt-6.2-sol" }],
+          }),
         };
-      return { ok: false, status: 500, text: async () => "{}" };
+      }
+      calls.push(JSON.parse(init.body).model);
+      const ok = calls.length === 2;
+      return {
+        ok,
+        status: ok ? 200 : 502,
+        text: async () =>
+          ok
+            ? JSON.stringify({
+                choices: [
+                  { finish_reason: "stop", message: { content: "ok" } },
+                ],
+              })
+            : JSON.stringify({ error: { type: "service_unavailable_error" } }),
+      };
     };
-    await assert.rejects(
-      complete({ effort: "high", fallback: "sol", model: "a" }, "x", {
+    const result = await complete(lanes({}).codex, "x", { env, fetchImpl });
+    assert.equal(result.model, "gpt-6.2-sol");
+    assert.deepEqual(calls, ["gpt-6.2-astra", "gpt-6.2-sol"]);
+
+    const written = [];
+    const original = process.stderr.write.bind(process.stderr);
+    process.stderr.write = (chunk) => {
+      written.push(String(chunk));
+      return true;
+    };
+    let thrown;
+    try {
+      await complete(lanes({}).codex, "SENTINEL-PROMPT", {
         env,
-        fetchImpl,
-      }),
-      /no reviewer model answered.*timed out after 30000 ms/u,
+        fetchImpl: async (url) =>
+          String(url).endsWith("/v1/models")
+            ? {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  data: [{ id: "gpt-6.2-astra" }, { id: "gpt-6.2-sol" }],
+                }),
+              }
+            : {
+                ok: false,
+                status: 502,
+                text: async () =>
+                  JSON.stringify({
+                    error: {
+                      message: "failed near SENTINEL-PROMPT",
+                      type: "service_unavailable_error",
+                    },
+                  }),
+              },
+      });
+    } catch (error) {
+      thrown = error;
+    } finally {
+      process.stderr.write = original;
+    }
+    assert.ok(thrown instanceof ReviewerError);
+    assert.equal(thrown.code, 3);
+    assert.match(
+      thrown.message,
+      /gpt-6\.2-astra: HTTP 502 service_unavailable_error; gpt-6\.2-sol: HTTP 502 service_unavailable_error/u,
     );
+    assert.doesNotMatch(thrown.message, /SENTINEL/u);
+    assert.doesNotMatch(written.join(""), /SENTINEL/u);
   });
 
-  void it("treats only sol and opus as families", async () => {
-    let posted;
+  void it("resolves family names case-insensitively and makes one attempt when fallback is omitted", async () => {
+    const calls = [];
     const fetchImpl = async (url, init) => {
-      if (String(url).endsWith("/v1/models")) assert.fail("no lookup");
-      posted = JSON.parse(init.body).model;
+      if (String(url).endsWith("/v1/models")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ id: "claude-opus-5-5" }, { id: "gpt-6.2-astra" }],
+          }),
+        };
+      }
+      calls.push(JSON.parse(init.body).model);
       return {
         ok: true,
         status: 200,
@@ -783,27 +1090,31 @@ void describe("fallback families", () => {
           }),
       };
     };
-    await complete({ effort: "high", model: "constructor" }, "x", {
+    const result = await complete({ effort: "high", model: " Opus " }, "x", {
       env,
       fetchImpl,
     });
-    assert.equal(posted, "constructor");
-  });
+    assert.equal(result.model, "claude-opus-5-5");
+    assert.deepEqual(calls, ["claude-opus-5-5"]);
 
-  void it("resolves sol to the newest Sol", async () => {
-    assert.equal(
-      await resolve("sol", [
-        "gpt-5.6-sol",
-        "gpt-6.2-sol",
-        "gpt-6.1-sol",
-        "gpt-6.2-astra",
-        "developer/gpt-7-sol",
-      ]),
-      "gpt-6.2-sol",
+    const failedPosts = [];
+    await assert.rejects(
+      complete({ effort: "high", model: "ASTRA" }, "x", {
+        env,
+        fetchImpl: async (url, init) => {
+          if (String(url).endsWith("/v1/models")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ data: [{ id: "gpt-6.2-astra" }] }),
+            };
+          }
+          failedPosts.push(JSON.parse(init.body).model);
+          return { ok: false, status: 502, text: async () => "{}" };
+        },
+      }),
+      ReviewerError,
     );
-    assert.equal(
-      await resolve("sol", ["gpt-6.10-sol", "gpt-6.9-sol"]),
-      "gpt-6.10-sol",
-    );
+    assert.deepEqual(failedPosts, ["gpt-6.2-astra"]);
   });
 });

@@ -2,9 +2,11 @@
 // Cross-agent reviewer: sends only the requested files or line ranges to a
 // model through the local CLIProxyAPI, except the Gemini lane which invokes
 // the Antigravity CLI directly. The model gets text only: no tools, no MCP
-// servers, no checkout access. Each lane tries its vendor's latest model, then
-// once its fallback (the newest Sol, the newest Opus, Gemini Neon). A timeout
-// blocks the review without a fallback.
+// servers, no checkout access. Each lane dynamically picks the latest model
+// from its Frontier Lab's catalog at runtime (OpenAI Astra -> Sol, Anthropic
+// Fable -> Opus, Google Gemini Neon with no fallback), enforcing minimum
+// version floors so a flapping proxy fails loudly instead of silently
+// downgrading to an older generation. A timeout blocks without a fallback.
 //
 //   scripts/reviewer.sh review-files (--cached|--worktree|--uncommitted|--range A..B) [--reviewer codex|claude|gemini] -- <paths...>
 //   scripts/reviewer.sh review-lines [--reviewer codex|claude|gemini] -- <file:start-end>...
@@ -17,16 +19,23 @@
 //   review-lines: the named line ranges of regular files inside the
 //     repository (gitignored plans included). Symlinks are refused.
 //
+// Dynamic families and minimum floors (see FAMILIES below):
+//   astra  newest gpt-*-astra       (>= 6.2, via CLIProxyAPI /v1/models)
+//   sol    newest gpt-*-sol         (>= 6.2, via CLIProxyAPI /v1/models)
+//   fable  newest claude-fable-*    (>= 5.2, via CLIProxyAPI /v1/models)
+//   opus   newest claude-opus-*     (>= 5.5, via CLIProxyAPI /v1/models)
+//   neon   newest gemini-*-neon     (>= 4,   via `antigravity models`)
+//
 // Environment (all optional):
 //   CLIPROXY_BASE_URL              default http://127.0.0.1:8317
 //   CLIPROXY_API_KEY               default: first api-keys entry of ~/cli-proxy-api/config.yaml
-//   CODEX_REVIEWER_MODEL           default gpt-6.2-astra
-//   CODEX_REVIEWER_MODEL_FALLBACK  default "sol" = newest gpt-*-sol the proxy lists
-//   CLAUDE_REVIEWER_MODEL          default claude-fable-5-2
-//   CLAUDE_REVIEWER_MODEL_FALLBACK default "opus" = newest claude-opus-* the proxy lists
+//   CODEX_REVIEWER_MODEL           default "astra" (or an explicit model ID)
+//   CODEX_REVIEWER_MODEL_FALLBACK  default "sol" (or an explicit model ID, or "none")
+//   CLAUDE_REVIEWER_MODEL          default "fable" (or an explicit model ID)
+//   CLAUDE_REVIEWER_MODEL_FALLBACK default "opus" (or an explicit model ID, or "none")
 //   CODEX_REVIEWER_EFFORT / CLAUDE_REVIEWER_EFFORT  high (default), xhigh or max
-//   GEMINI_REVIEWER_MODEL          default gemini-4-neon (Antigravity; Carbon is too slow to finish a review)
-//   GEMINI_REVIEWER_MODEL_FALLBACK default none
+//   GEMINI_REVIEWER_MODEL          default "neon" (Antigravity; Carbon is too slow to finish a review)
+//   GEMINI_REVIEWER_MODEL_FALLBACK default none (or an explicit model ID)
 //   GEMINI_REVIEWER_COMMAND        default installed Antigravity CLI
 //   GEMINI_REVIEWER_EFFORT         high (default), medium or low; sent as --effort
 //   REVIEWER_TIMEOUT_MS            default 600000; a timeout blocks the review (no fallback)
@@ -44,7 +53,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 
 export const MAX_FILE_CHARS = 80_000;
 export const MAX_PROMPT_CHARS = 600_000;
@@ -81,24 +90,73 @@ function thoughtLevel(value) {
   return resolved;
 }
 
+// Single source of truth for dynamic latest-model families and their minimum
+// version floors across all three Frontier Labs. A trailing 8-digit date on
+// Claude models is a snapshot stamp, not a minor version (`claude-opus-5-2-20250514`
+// ranks as 5.2); among equal versions the latest snapshot wins, and an undated
+// moving alias beats any snapshot.
+export const FAMILIES = Object.freeze({
+  astra: Object.freeze({
+    floor: Object.freeze([6, 2]),
+    floorLabel: "6.2",
+    pattern: /^gpt-(\d{1,3})(?:\.(\d{1,3}))?-astra$/u,
+    transport: "proxy",
+  }),
+  fable: Object.freeze({
+    floor: Object.freeze([5, 2]),
+    floorLabel: "5.2",
+    pattern: /^claude-fable-(\d{1,3})(?:-(?!\d{8}$)(\d{1,3}))?(?:-(\d{8}))?$/u,
+    transport: "proxy",
+  }),
+  neon: Object.freeze({
+    floor: Object.freeze([4, 0]),
+    floorLabel: "4",
+    pattern: /^gemini-(\d{1,3})(?:\.(\d{1,3}))?-neon$/u,
+    transport: "antigravity",
+  }),
+  opus: Object.freeze({
+    floor: Object.freeze([5, 5]),
+    floorLabel: "5.5",
+    pattern: /^claude-opus-(\d{1,3})(?:-(?!\d{8}$)(\d{1,3}))?(?:-(\d{8}))?$/u,
+    transport: "proxy",
+  }),
+  sol: Object.freeze({
+    floor: Object.freeze([6, 2]),
+    floorLabel: "6.2",
+    pattern: /^gpt-(\d{1,3})(?:\.(\d{1,3}))?-sol$/u,
+    transport: "proxy",
+  }),
+});
+
+function envModel(override, fallbackDefault) {
+  const trimmed = (override ?? "").trim();
+  return trimmed || fallbackDefault;
+}
+
+function envFallback(override, fallbackDefault) {
+  const trimmed = (override ?? "").trim();
+  if (trimmed.toLowerCase() === "none") return "";
+  return trimmed || fallbackDefault;
+}
+
 export function lanes(env = process.env) {
   return {
     claude: {
       effort: effort(env.CLAUDE_REVIEWER_EFFORT),
-      fallback: env.CLAUDE_REVIEWER_MODEL_FALLBACK || "opus",
-      model: env.CLAUDE_REVIEWER_MODEL || "claude-fable-5-2",
+      fallback: envFallback(env.CLAUDE_REVIEWER_MODEL_FALLBACK, "opus"),
+      model: envModel(env.CLAUDE_REVIEWER_MODEL, "fable"),
       parameter: "reasoning_effort",
     },
     codex: {
       effort: effort(env.CODEX_REVIEWER_EFFORT),
-      fallback: env.CODEX_REVIEWER_MODEL_FALLBACK || "sol",
-      model: env.CODEX_REVIEWER_MODEL || "gpt-6.2-astra",
+      fallback: envFallback(env.CODEX_REVIEWER_MODEL_FALLBACK, "sol"),
+      model: envModel(env.CODEX_REVIEWER_MODEL, "astra"),
       parameter: "reasoning_effort",
     },
     gemini: {
       effort: thoughtLevel(env.GEMINI_REVIEWER_EFFORT),
-      fallback: env.GEMINI_REVIEWER_MODEL_FALLBACK || "",
-      model: env.GEMINI_REVIEWER_MODEL || "gemini-4-neon",
+      fallback: envFallback(env.GEMINI_REVIEWER_MODEL_FALLBACK, ""),
+      model: envModel(env.GEMINI_REVIEWER_MODEL, "neon"),
       parameter: "thought_level",
       transport: "antigravity",
     },
@@ -348,21 +406,20 @@ function redact(text, key) {
   return key ? text.split(key).join("[redacted]") : text;
 }
 
-// Fallback aliases name a model family; each resolves to the newest member the
-// proxy lists. A trailing 8-digit date is a snapshot stamp, not a minor version:
-// `claude-opus-4-20250514` ranks as 4, `claude-opus-5-2-20250514` as 5.2.
-// Among equal versions the latest snapshot wins, and an undated name (the
-// provider's moving alias) beats any snapshot.
-const FAMILIES = {
-  opus: /^claude-opus-(\d+)(?:-(?!\d{8}$)(\d+))?(?:-(\d{8}))?$/u,
-  sol: /^gpt-(\d+)(?:\.(\d+))?-sol$/u,
-};
+const CATALOG_TIMEOUT_MS = 10_000;
+const ALREADY_TRIED = Symbol("already tried");
 
 function familyVersion(pattern, id) {
   const match = pattern.exec(id);
   if (!match) return null;
   const date = match[3] ? Number(match[3]) : Number.POSITIVE_INFINITY;
   return [Number(match[1]), Number(match[2] ?? 0), date];
+}
+
+function meetsFloor(version, floor) {
+  return (
+    version[0] > floor[0] || (version[0] === floor[0] && version[1] >= floor[1])
+  );
 }
 
 function newerFirst(a, b) {
@@ -372,42 +429,149 @@ function newerFirst(a, b) {
   return 0;
 }
 
-const CATALOG_TIMEOUT_MS = 30_000;
-
-async function resolveModel(name, base, key, fetchImpl) {
-  if (!Object.hasOwn(FAMILIES, name)) return name;
-  const pattern = FAMILIES[name];
-  let response;
-  let listing;
-  try {
-    response = await fetchImpl(`${base}/v1/models`, {
-      headers: { authorization: `Bearer ${key}` },
-      redirect: "error",
-      signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
-    });
-    listing = response.ok ? await response.json() : null;
-  } catch (error) {
-    // Not the review timing out: report the lookup as this model's failure.
-    throw new Error(
-      error instanceof Error && error.name === "TimeoutError"
-        ? `listing models to resolve "${name}" timed out after ${CATALOG_TIMEOUT_MS} ms`
-        : `could not list models to resolve "${name}"`,
-    );
+function assertExplicitModelAllowed(id) {
+  for (const [familyName, spec] of Object.entries(FAMILIES)) {
+    const version = familyVersion(spec.pattern, id);
+    if (!version) continue;
+    if (!meetsFloor(version, spec.floor)) {
+      throw new Error(
+        `"${id}" is below the minimum floor ${spec.floorLabel} for "${familyName}"`,
+      );
+    }
+    return;
   }
-  if (!response.ok)
-    throw new Error(
-      `could not list models to resolve "${name}": HTTP ${response.status}`,
-    );
-  const ids = (listing?.data ?? []).map((model) => model.id);
-  const newest = ids
-    .map((id) => ({ id, version: familyVersion(pattern, id) }))
-    .filter((entry) => entry.version)
-    .sort(newerFirst)[0];
-  if (!newest) throw new Error(`the proxy lists no model for "${name}"`);
-  return newest.id;
 }
 
-const ALREADY_TRIED = Symbol("already tried");
+export function pickNewestForFamily(familyName, ids, sourceLabel = "catalog") {
+  const spec = FAMILIES[familyName];
+  if (!spec) throw new Error(`unknown model family "${familyName}"`);
+  const candidates = [...ids]
+    .map((id) => ({ id, version: familyVersion(spec.pattern, id) }))
+    .filter((entry) => entry.version)
+    .sort(newerFirst);
+  const eligible = candidates.find((entry) =>
+    meetsFloor(entry.version, spec.floor),
+  );
+  if (eligible) return eligible.id;
+  if (candidates[0]) {
+    throw new Error(
+      `${sourceLabel} lists no model for "${familyName}" >= ${spec.floorLabel} (highest found: ${candidates[0].id})`,
+    );
+  }
+  throw new Error(
+    `${sourceLabel} lists no model for "${familyName}" (>= ${spec.floorLabel})`,
+  );
+}
+
+function createProxyModelListing(base, key, fetchImpl, timeoutMs) {
+  let cachedPromise = null;
+  return () => {
+    if (cachedPromise) return cachedPromise;
+    cachedPromise = (async () => {
+      let lastError;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        let response;
+        let listing;
+        try {
+          response = await fetchImpl(`${base}/v1/models`, {
+            headers: { authorization: `Bearer ${key}` },
+            redirect: "error",
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          listing = response.ok ? await response.json() : null;
+        } catch (error) {
+          const isTimeout =
+            error instanceof Error &&
+            (error.name === "TimeoutError" || error.name === "AbortError");
+          lastError = new Error(
+            isTimeout
+              ? `listing models timed out after ${timeoutMs} ms`
+              : "could not list models from proxy",
+          );
+          if (isTimeout) break;
+          continue;
+        }
+        if (!response.ok) {
+          lastError = new Error(
+            `could not list models from proxy: HTTP ${response.status}`,
+          );
+          if (response.status >= 500) continue;
+          break;
+        }
+        if (!Array.isArray(listing?.data)) {
+          throw new Error("proxy /v1/models returned no data array");
+        }
+        return listing.data
+          .map((model) => model?.id)
+          .filter((id) => typeof id === "string");
+      }
+      throw lastError;
+    })();
+    return cachedPromise;
+  };
+}
+
+async function resolveProxyModel(name, listModels) {
+  const trimmed = name.trim();
+  const normalized = trimmed.toLowerCase();
+  if (!Object.hasOwn(FAMILIES, normalized)) {
+    assertExplicitModelAllowed(trimmed);
+    return trimmed;
+  }
+  if (FAMILIES[normalized].transport !== "proxy") {
+    throw new Error(
+      `"${normalized}" is an antigravity family, not a proxy model`,
+    );
+  }
+  const ids = await listModels();
+  return pickNewestForFamily(normalized, ids, "the proxy");
+}
+
+function createAntigravityModelListing(command, execFileImpl, timeoutMs) {
+  let cachedPromise = null;
+  return () => {
+    if (cachedPromise) return cachedPromise;
+    cachedPromise = (async () => {
+      let stdout;
+      try {
+        ({ stdout } = await execFileImpl(command, ["models"], {
+          encoding: "utf8",
+          killSignal: "SIGKILL",
+          timeout: timeoutMs,
+        }));
+      } catch (error) {
+        if (error?.killed || error?.code === "ETIMEDOUT") {
+          throw new Error(
+            `\`antigravity models\` timed out after ${timeoutMs} ms`,
+          );
+        }
+        throw new Error(
+          `\`antigravity models\` failed (${antigravityFailure(error)})`,
+        );
+      }
+      return stripVTControlCharacters(String(stdout))
+        .split(/[\s,|│()[\]{}:;"'<>`*=/]+/u)
+        .filter(Boolean);
+    })();
+    return cachedPromise;
+  };
+}
+
+async function resolveAntigravityModel(name, listModels) {
+  const trimmed = name.trim();
+  const normalized = trimmed.toLowerCase();
+  if (!Object.hasOwn(FAMILIES, normalized)) {
+    assertExplicitModelAllowed(trimmed);
+    return trimmed;
+  }
+  if (FAMILIES[normalized].transport !== "antigravity") {
+    throw new Error(
+      `"${normalized}" is a proxy family, not an Antigravity model`,
+    );
+  }
+  const tokens = await listModels();
+  return pickNewestForFamily(normalized, tokens, "`antigravity models`");
+}
 
 // The lane's model, then its fallback once (unless absent or the same).
 function laneModels(lane) {
@@ -490,7 +654,7 @@ function antigravityFailure(error) {
 async function completeWithAntigravity(
   lane,
   prompt,
-  { env, execFileImpl = execFileAsync },
+  { env, execFileImpl = execFileAsync, catalogTimeoutMs = CATALOG_TIMEOUT_MS },
 ) {
   const timeout = Number(env.REVIEWER_TIMEOUT_MS || 600_000);
   if (Buffer.byteLength(prompt) > MAX_ARGV_PROMPT_BYTES) {
@@ -506,8 +670,26 @@ async function completeWithAntigravity(
       3,
     );
   }
+  const listModels = createAntigravityModelListing(
+    command,
+    execFileImpl,
+    catalogTimeoutMs,
+  );
   const problems = [];
-  for (const model of laneModels(lane)) {
+  const tried = new Set();
+  for (const wanted of laneModels(lane)) {
+    let model = wanted;
+    try {
+      model = await resolveAntigravityModel(wanted, listModels);
+    } catch (error) {
+      problems.push(
+        `${wanted}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      process.stderr.write(`Reviewer ${problems.at(-1)}\n`);
+      continue;
+    }
+    if (tried.has(model)) continue;
+    tried.add(model);
     const sandbox = mkdtempSync(join(tmpdir(), "reviewer-"));
     try {
       const args = [
@@ -584,7 +766,12 @@ export function parseCompletion(body) {
 export async function complete(
   lane,
   material,
-  { env = process.env, fetchImpl = fetch, execFileImpl = execFileAsync } = {},
+  {
+    env = process.env,
+    fetchImpl = fetch,
+    execFileImpl = execFileAsync,
+    catalogTimeoutMs = CATALOG_TIMEOUT_MS,
+  } = {},
 ) {
   const prompt = `${INSTRUCTIONS}\n\n${material}`;
   if (prompt.length > MAX_PROMPT_CHARS) {
@@ -593,11 +780,21 @@ export async function complete(
     );
   }
   if (lane.transport === "antigravity") {
-    return completeWithAntigravity(lane, prompt, { env, execFileImpl });
+    return completeWithAntigravity(lane, prompt, {
+      catalogTimeoutMs,
+      env,
+      execFileImpl,
+    });
   }
   const base = env.CLIPROXY_BASE_URL || "http://127.0.0.1:8317";
   const key = apiKey(env);
   const timeout = Number(env.REVIEWER_TIMEOUT_MS || 600_000);
+  const listModels = createProxyModelListing(
+    base,
+    key,
+    fetchImpl,
+    catalogTimeoutMs,
+  );
   const problems = [];
   const tried = new Set();
   for (const wanted of laneModels(lane)) {
@@ -606,7 +803,7 @@ export async function complete(
       let response;
       let body;
       try {
-        model = await resolveModel(wanted, base, key, fetchImpl);
+        model = await resolveProxyModel(wanted, listModels);
         if (tried.has(model)) return ALREADY_TRIED;
         tried.add(model);
         response = await fetchImpl(`${base}/v1/chat/completions`, {
@@ -679,10 +876,45 @@ export async function complete(
   return blockedAfter(problems);
 }
 
+async function resolveFallbackForDoctor(
+  lane,
+  { env, fetchImpl, execFileImpl, catalogTimeoutMs },
+) {
+  if (!lane.fallback) return "";
+  try {
+    if (lane.transport === "antigravity") {
+      const listModels = createAntigravityModelListing(
+        antigravityCommand(env),
+        execFileImpl,
+        catalogTimeoutMs,
+      );
+      return await resolveAntigravityModel(lane.fallback, listModels);
+    }
+    const base = env.CLIPROXY_BASE_URL || "http://127.0.0.1:8317";
+    const key = apiKey(env);
+    const listModels = createProxyModelListing(
+      base,
+      key,
+      fetchImpl,
+      catalogTimeoutMs,
+    );
+    return await resolveProxyModel(lane.fallback, listModels);
+  } catch (error) {
+    return fail(
+      `Review blocked: fallback ${lane.fallback} unavailable (${error instanceof Error ? error.message : String(error)})`,
+      3,
+    );
+  }
+}
+
 export async function main(
   argv = process.argv.slice(2),
   env = process.env,
-  { fetchImpl = fetch, execFileImpl = execFileAsync } = {},
+  {
+    fetchImpl = fetch,
+    execFileImpl = execFileAsync,
+    catalogTimeoutMs = CATALOG_TIMEOUT_MS,
+  } = {},
 ) {
   const { command, options } = parseArgs(argv);
   const allLanes = lanes(env);
@@ -699,9 +931,17 @@ export async function main(
       const { model, text } = await complete(
         lane,
         "Reply with the single word: ok",
-        { env, fetchImpl, execFileImpl },
+        { catalogTimeoutMs, env, execFileImpl, fetchImpl },
       );
-      const fallback = lane.fallback ? ` (fallback ${lane.fallback})` : "";
+      const resolvedFallback = await resolveFallbackForDoctor(lane, {
+        catalogTimeoutMs,
+        env,
+        execFileImpl,
+        fetchImpl,
+      });
+      const fallback = resolvedFallback
+        ? ` (fallback ${resolvedFallback})`
+        : "";
       process.stdout.write(
         `${name}: ${model}${fallback}, effort ${lane.effort}: ${text.trim().slice(0, 20)}\n`,
       );
