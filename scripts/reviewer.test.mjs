@@ -126,8 +126,8 @@ void describe("lanes", () => {
   void it("configures the Gemini lane with Antigravity's thought level", () => {
     assert.deepEqual(lanes({}).gemini, {
       effort: "high",
-      fallback: "",
-      model: "neon",
+      fallback: "neon",
+      model: "carbon",
       parameter: "thought_level",
       transport: "antigravity",
     });
@@ -139,6 +139,10 @@ void describe("lanes", () => {
     assert.equal(
       lanes({ GEMINI_REVIEWER_MODEL: " custom-gemini " }).gemini.model,
       "custom-gemini",
+    );
+    assert.equal(
+      lanes({ GEMINI_REVIEWER_MODEL_FALLBACK: "none" }).gemini.fallback,
+      "",
     );
     assert.throws(
       () => lanes({ GEMINI_REVIEWER_EFFORT: "xhigh" }),
@@ -162,7 +166,7 @@ void describe("lanes", () => {
       {
         claude: ["fable", "opus"],
         codex: ["astra", "sol"],
-        gemini: ["neon", ""],
+        gemini: ["carbon", "neon"],
       },
     );
     assert.equal(
@@ -353,7 +357,7 @@ void describe("complete", () => {
     }
   });
 
-  void it("blocks after one Gemini Neon failure, or tries a configured fallback once, without repeating the prompt", async () => {
+  void it("tries Gemini Carbon then Neon fallback once on error or timeout without repeating the prompt", async () => {
     for (const outcome of [
       () => {
         const error = new Error(
@@ -364,14 +368,23 @@ void describe("complete", () => {
           'AGY_ERROR: {"short_error":"bad input SENTINEL-PROMPT","status":"RESOURCE_EXHAUSTED"}';
         throw error;
       },
+      () => {
+        const error = new Error(
+          "Command failed: antigravity --print=SENTINEL-PROMPT",
+        );
+        error.killed = true;
+        error.code = "ETIMEDOUT";
+        throw error;
+      },
       () => ({ stdout: "not json", stderr: "" }),
       () => ({ stdout: JSON.stringify({ status: "SUCCESS", response: " " }) }),
     ]) {
       for (const [laneEnv, expected] of [
-        [{}, ["gemini-4-neon"]],
+        [{}, ["gemini-4-carbon", "gemini-4-neon"]],
+        [{ GEMINI_REVIEWER_MODEL_FALLBACK: "none" }, ["gemini-4-carbon"]],
         [
           { GEMINI_REVIEWER_MODEL_FALLBACK: "gemini-4-other" },
-          ["gemini-4-neon", "gemini-4-other"],
+          ["gemini-4-carbon", "gemini-4-other"],
         ],
       ]) {
         const models = [];
@@ -382,7 +395,12 @@ void describe("complete", () => {
             execFileImpl: async (_command, args) => {
               if (args[0] === "mcp") return { stdout: NO_MCP, stderr: "" };
               if (args[0] === "models")
-                return { stdout: "gemini-4-neon (default)\n", stderr: "" };
+                return {
+                  stdout:
+                    "gemini-4-carbon-high   Gemini 4 Carbon (High)\n" +
+                    "gemini-4-neon-high     Gemini 4 Neon (High)\n",
+                  stderr: "",
+                };
               models.push(args[args.indexOf("--model") + 1]);
               return outcome();
             },
@@ -396,6 +414,41 @@ void describe("complete", () => {
         assert.deepEqual(models, expected);
       }
     }
+  });
+
+  void it("falls back to Gemini Neon when Carbon times out", async () => {
+    const models = [];
+    const result = await complete(lanes({}).gemini, "x", {
+      env: { ...env, GEMINI_REVIEWER_COMMAND: "antigravity-test" },
+      execFileImpl: async (_command, args) => {
+        if (args[0] === "mcp") return { stdout: NO_MCP, stderr: "" };
+        if (args[0] === "models")
+          return {
+            stdout:
+              "gemini-4-carbon-high   Gemini 4 Carbon (High)\n" +
+              "gemini-4-neon-high     Gemini 4 Neon (High)\n",
+            stderr: "",
+          };
+        const model = args[args.indexOf("--model") + 1];
+        models.push(model);
+        if (model === "gemini-4-carbon") {
+          const error = new Error("timed out");
+          error.killed = true;
+          error.code = "ETIMEDOUT";
+          throw error;
+        }
+        return {
+          stdout: JSON.stringify({
+            status: "SUCCESS",
+            response: "ok from neon",
+          }),
+          stderr: "",
+        };
+      },
+    });
+    assert.deepEqual(models, ["gemini-4-carbon", "gemini-4-neon"]);
+    assert.equal(result.model, "gemini-4-neon");
+    assert.equal(result.text, "ok from neon");
   });
 
   void it("refuses a Gemini prompt over the argument size limit", async () => {
@@ -499,7 +552,12 @@ void describe("complete", () => {
           execFileImpl: async (_command, args) => {
             if (args[0] === "mcp") return { stdout: NO_MCP, stderr: "" };
             if (args[0] === "models")
-              return { stdout: "  gemini-4-neon  (default)\n", stderr: "" };
+              return {
+                stdout:
+                  "  gemini-4-carbon-high  Gemini 4 Carbon (High)\n" +
+                  "  gemini-4-neon-high    Gemini 4 Neon (High)\n",
+                stderr: "",
+              };
             return {
               stdout: JSON.stringify({ status: "SUCCESS", response: "ok" }),
               stderr: "",
@@ -519,7 +577,10 @@ void describe("complete", () => {
       text,
       /claude: claude-fable-5-2 \(fallback claude-opus-5-5\), effort high: ok/,
     );
-    assert.match(text, /gemini: gemini-4-neon, effort high: ok/);
+    assert.match(
+      text,
+      /gemini: gemini-4-carbon \(fallback gemini-4-neon\), effort high: ok/,
+    );
   });
 
   void it("never prints the API key from an error body", async () => {
@@ -634,9 +695,10 @@ void describe("dynamic frontier-lab resolution and floors", () => {
     CLIPROXY_BASE_URL: "http://stub",
   };
 
-  void it("picks the newest release for each of the five families and enforces minimum floors", () => {
+  void it("picks the newest release for each of the six families and enforces minimum floors", () => {
     assert.deepEqual(Object.keys(FAMILIES).sort(), [
       "astra",
+      "carbon",
       "fable",
       "neon",
       "opus",
@@ -687,11 +749,25 @@ void describe("dynamic frontier-lab resolution and floors", () => {
       "claude-opus-5-5-20261001",
     );
     assert.equal(
+      pickNewestForFamily("carbon", [
+        "gemini-3.5-carbon-high",
+        "gemini-4-carbon-low",
+        "gemini-4-carbon-high",
+        "gemini-4.5-carbon-medium",
+        "gemini-5-neon-high",
+      ]),
+      "gemini-4.5-carbon",
+    );
+    assert.equal(
+      pickNewestForFamily("carbon", ["gemini-4-carbon-high"]),
+      "gemini-4-carbon",
+    );
+    assert.equal(
       pickNewestForFamily("neon", [
         "gemini-3.5-neon",
-        "gemini-4-neon",
-        "gemini-4.5-neon",
-        "gemini-5-carbon",
+        "gemini-4-neon-high",
+        "gemini-4.5-neon-medium",
+        "gemini-5-carbon-high",
       ]),
       "gemini-4.5-neon",
     );
@@ -766,7 +842,7 @@ void describe("dynamic frontier-lab resolution and floors", () => {
     assert.deepEqual(posts, ["gpt-6.2-sol"]);
   });
 
-  void it("resolves Gemini Neon dynamically from `antigravity models` table/ANSI output and enforces floor >= 4", async () => {
+  void it("resolves Gemini Carbon (and Neon fallback) dynamically from effort-suffixed `antigravity models` output and enforces floor >= 4", async () => {
     const usedModels = [];
     const result = await complete(lanes({}).gemini, "x", {
       env: { ...env, GEMINI_REVIEWER_COMMAND: "antigravity-test" },
@@ -776,9 +852,9 @@ void describe("dynamic frontier-lab resolution and floors", () => {
           return {
             stdout:
               "\u001b[1mMODEL\u001b[0m | STATUS\n" +
-              "gemini-4-neon (default) | available\n" +
-              "gemini-4.5-neon | available\n" +
-              "gemini-5-carbon | available\n",
+              "gemini-4-neon-high | available\n" +
+              "gemini-4.5-neon-high | available\n" +
+              "gemini-5-carbon-high | available\n",
             stderr: "",
           };
         }
@@ -789,8 +865,8 @@ void describe("dynamic frontier-lab resolution and floors", () => {
         };
       },
     });
-    assert.equal(result.model, "gemini-4.5-neon");
-    assert.deepEqual(usedModels, ["gemini-4.5-neon"]);
+    assert.equal(result.model, "gemini-5-carbon");
+    assert.deepEqual(usedModels, ["gemini-5-carbon"]);
 
     const downgradedModels = [];
     await assert.rejects(
@@ -799,7 +875,10 @@ void describe("dynamic frontier-lab resolution and floors", () => {
         execFileImpl: async (_command, args) => {
           if (args[0] === "mcp") return { stdout: NO_MCP, stderr: "" };
           if (args[0] === "models")
-            return { stdout: "gemini-3.5-neon\n", stderr: "" };
+            return {
+              stdout: "gemini-3.5-carbon-high\ngemini-3.5-neon-high\n",
+              stderr: "",
+            };
           downgradedModels.push(args[args.indexOf("--model") + 1]);
           return {
             stdout: JSON.stringify({ status: "SUCCESS", response: "ok" }),
@@ -807,7 +886,7 @@ void describe("dynamic frontier-lab resolution and floors", () => {
           };
         },
       }),
-      /neon.*>= 4.*gemini-3\.5-neon/u,
+      /carbon.*>= 4.*gemini-3\.5-carbon-high.*neon.*>= 4.*gemini-3\.5-neon-high/u,
     );
     assert.deepEqual(downgradedModels, []);
   });

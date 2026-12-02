@@ -4,9 +4,10 @@
 // the Antigravity CLI directly. The model gets text only: no tools, no MCP
 // servers, no checkout access. Each lane dynamically picks the latest model
 // from its Frontier Lab's catalog at runtime (OpenAI Astra -> Sol, Anthropic
-// Fable -> Opus, Google Gemini Neon with no fallback), enforcing minimum
-// version floors so a flapping proxy fails loudly instead of silently
-// downgrading to an older generation. A timeout blocks without a fallback.
+// Fable -> Opus, Google Gemini Carbon -> Neon), enforcing minimum version
+// floors so a flapping proxy fails loudly instead of silently downgrading to
+// an older generation. A timeout on Codex/Claude blocks without a fallback; a
+// timeout on Gemini falls back to Neon.
 //
 //   scripts/reviewer.sh review-files (--cached|--worktree|--uncommitted|--range A..B) [--reviewer codex|claude|gemini] -- <paths...>
 //   scripts/reviewer.sh review-lines [--reviewer codex|claude|gemini] -- <file:start-end>...
@@ -24,6 +25,7 @@
 //   sol    newest gpt-*-sol         (>= 6.2, via CLIProxyAPI /v1/models)
 //   fable  newest claude-fable-*    (>= 5.2, via CLIProxyAPI /v1/models)
 //   opus   newest claude-opus-*     (>= 5.5, via CLIProxyAPI /v1/models)
+//   carbon newest gemini-*-carbon   (>= 4,   via `antigravity models`)
 //   neon   newest gemini-*-neon     (>= 4,   via `antigravity models`)
 //
 // Environment (all optional):
@@ -34,11 +36,11 @@
 //   CLAUDE_REVIEWER_MODEL          default "fable" (or an explicit model ID)
 //   CLAUDE_REVIEWER_MODEL_FALLBACK default "opus" (or an explicit model ID, or "none")
 //   CODEX_REVIEWER_EFFORT / CLAUDE_REVIEWER_EFFORT  high (default), xhigh or max
-//   GEMINI_REVIEWER_MODEL          default "neon" (Antigravity; Carbon is too slow to finish a review)
-//   GEMINI_REVIEWER_MODEL_FALLBACK default none (or an explicit model ID)
+//   GEMINI_REVIEWER_MODEL          default "carbon" (or an explicit model ID)
+//   GEMINI_REVIEWER_MODEL_FALLBACK default "neon" (or an explicit model ID, or "none")
 //   GEMINI_REVIEWER_COMMAND        default installed Antigravity CLI
 //   GEMINI_REVIEWER_EFFORT         high (default), medium or low; sent as --effort
-//   REVIEWER_TIMEOUT_MS            default 600000; a timeout blocks the review (no fallback)
+//   REVIEWER_TIMEOUT_MS            default 600000; Codex/Claude timeout blocks, Gemini falls back to Neon
 //   REVIEWER_DRY_RUN=1             print the material and send nothing
 import { execFile, execFileSync } from "node:child_process";
 import {
@@ -102,6 +104,13 @@ export const FAMILIES = Object.freeze({
     pattern: /^gpt-(\d{1,3})(?:\.(\d{1,3}))?-astra$/u,
     transport: "proxy",
   }),
+  carbon: Object.freeze({
+    floor: Object.freeze([4, 0]),
+    floorLabel: "4",
+    pattern:
+      /^gemini-(\d{1,3})(?:\.(\d{1,3}))?-carbon(?:-(?:low|medium|high|xhigh|max))?$/u,
+    transport: "antigravity",
+  }),
   fable: Object.freeze({
     floor: Object.freeze([5, 2]),
     floorLabel: "5.2",
@@ -111,7 +120,8 @@ export const FAMILIES = Object.freeze({
   neon: Object.freeze({
     floor: Object.freeze([4, 0]),
     floorLabel: "4",
-    pattern: /^gemini-(\d{1,3})(?:\.(\d{1,3}))?-neon$/u,
+    pattern:
+      /^gemini-(\d{1,3})(?:\.(\d{1,3}))?-neon(?:-(?:low|medium|high|xhigh|max))?$/u,
     transport: "antigravity",
   }),
   opus: Object.freeze({
@@ -155,8 +165,8 @@ export function lanes(env = process.env) {
     },
     gemini: {
       effort: thoughtLevel(env.GEMINI_REVIEWER_EFFORT),
-      fallback: envFallback(env.GEMINI_REVIEWER_MODEL_FALLBACK, ""),
-      model: envModel(env.GEMINI_REVIEWER_MODEL, "neon"),
+      fallback: envFallback(env.GEMINI_REVIEWER_MODEL_FALLBACK, "neon"),
+      model: envModel(env.GEMINI_REVIEWER_MODEL, "carbon"),
       parameter: "thought_level",
       transport: "antigravity",
     },
@@ -452,7 +462,11 @@ export function pickNewestForFamily(familyName, ids, sourceLabel = "catalog") {
   const eligible = candidates.find((entry) =>
     meetsFloor(entry.version, spec.floor),
   );
-  if (eligible) return eligible.id;
+  if (eligible) {
+    return spec.transport === "antigravity"
+      ? eligible.id.replace(/-(?:low|medium|high|xhigh|max)$/u, "")
+      : eligible.id;
+  }
   if (candidates[0]) {
     throw new Error(
       `${sourceLabel} lists no model for "${familyName}" >= ${spec.floorLabel} (highest found: ${candidates[0].id})`,
@@ -527,18 +541,36 @@ async function resolveProxyModel(name, listModels) {
   return pickNewestForFamily(normalized, ids, "the proxy");
 }
 
-function createAntigravityModelListing(command, execFileImpl, timeoutMs) {
+// Harness shells sometimes set a loopback SSH_CONNECTION placeholder, which
+// makes the Antigravity CLI skip the macOS Keyring and report "not logged in".
+function antigravityExecOptions(env, options) {
+  const sshConn = env?.SSH_CONNECTION ?? "";
+  if (/^127\.0\.0\.1\s+0\s+127\.0\.0\.1\s+0$/u.test(sshConn) && !env?.SSH_TTY) {
+    const cleanEnv = { ...process.env, ...env };
+    delete cleanEnv.SSH_CONNECTION;
+    delete cleanEnv.SSH_CLIENT;
+    delete cleanEnv.SSH_TTY;
+    return { ...options, env: cleanEnv };
+  }
+  return options;
+}
+
+function createAntigravityModelListing(command, execFileImpl, timeoutMs, env) {
   let cachedPromise = null;
   return () => {
     if (cachedPromise) return cachedPromise;
     cachedPromise = (async () => {
       let stdout;
       try {
-        ({ stdout } = await execFileImpl(command, ["models"], {
-          encoding: "utf8",
-          killSignal: "SIGKILL",
-          timeout: timeoutMs,
-        }));
+        ({ stdout } = await execFileImpl(
+          command,
+          ["models"],
+          antigravityExecOptions(env, {
+            encoding: "utf8",
+            killSignal: "SIGKILL",
+            timeout: timeoutMs,
+          }),
+        ));
       } catch (error) {
         if (error?.killed || error?.code === "ETIMEDOUT") {
           throw new Error(
@@ -674,6 +706,7 @@ async function completeWithAntigravity(
     command,
     execFileImpl,
     catalogTimeoutMs,
+    env,
   );
   const problems = [];
   const tried = new Set();
@@ -708,13 +741,17 @@ async function completeWithAntigravity(
         "--print-timeout",
         "0s",
       ];
-      const result = await execFileImpl(command, args, {
-        cwd: sandbox,
-        encoding: "utf8",
-        killSignal: "SIGKILL",
-        maxBuffer: 16 * 1024 * 1024,
-        timeout,
-      });
+      const result = await execFileImpl(
+        command,
+        args,
+        antigravityExecOptions(env, {
+          cwd: sandbox,
+          encoding: "utf8",
+          killSignal: "SIGKILL",
+          maxBuffer: 16 * 1024 * 1024,
+          timeout,
+        }),
+      );
       let body;
       try {
         body = JSON.parse(result.stdout);
@@ -732,9 +769,10 @@ async function completeWithAntigravity(
       problems.push(`${model}: incomplete answer`);
     } catch (error) {
       if (error?.killed || error?.code === "ETIMEDOUT") {
-        fail(`Review blocked: ${model} timed out after ${timeout} ms`, 3);
+        problems.push(`${model}: timed out after ${timeout} ms`);
+      } else {
+        problems.push(`${model}: ${antigravityFailure(error)}`);
       }
-      problems.push(`${model}: ${antigravityFailure(error)}`);
     } finally {
       rmSync(sandbox, { force: true, recursive: true });
     }
@@ -887,6 +925,7 @@ async function resolveFallbackForDoctor(
         antigravityCommand(env),
         execFileImpl,
         catalogTimeoutMs,
+        env,
       );
       return await resolveAntigravityModel(lane.fallback, listModels);
     }
