@@ -356,33 +356,33 @@ func TestApplyThinkingLogsNativeResponsesEffectiveEffort(t *testing.T) {
 	}{
 		{
 			name:       "update overrides top-level baseline",
-			body:       `{"model":"gpt-6.1-sol","reasoning":{"effort":"high","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"xhigh"}},{"role":"user","content":"ok"}]}`,
+			body:       `{"model":"gpt-6-sol","reasoning":{"effort":"high","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"xhigh"}},{"role":"user","content":"ok"}]}`,
 			wantEffort: "xhigh", wantLevel: thinking.LevelXHigh, wantMode: thinking.ModeLevel, wantBaseline: thinking.LevelHigh,
 		},
 		{
 			name:       "latest update wins",
-			body:       `{"model":"gpt-6.1-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"xhigh"}},{"type":"configuration_update","reasoning":{"effort":"max"}}]}`,
+			body:       `{"model":"gpt-6-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"xhigh"}},{"type":"configuration_update","reasoning":{"effort":"max"}}]}`,
 			wantEffort: "max", wantLevel: thinking.LevelMax, wantMode: thinking.ModeLevel, wantBaseline: thinking.LevelHigh,
 		},
 		{
 			name:       "trailing empty and nonstring updates keep last effective effort",
-			body:       `{"model":"gpt-6.1-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"xhigh"}},{"type":"configuration_update","reasoning":{"effort":null}},{"type":"configuration_update","reasoning":{"effort":42}},{"type":"configuration_update","reasoning":{"effort":"  "}}]}`,
+			body:       `{"model":"gpt-6-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"xhigh"}},{"type":"configuration_update","reasoning":{"effort":null}},{"type":"configuration_update","reasoning":{"effort":42}},{"type":"configuration_update","reasoning":{"effort":"  "}}]}`,
 			wantEffort: "xhigh", wantLevel: thinking.LevelXHigh, wantMode: thinking.ModeLevel, wantBaseline: thinking.LevelHigh,
 		},
 		{
 			name:       "top-level fallback without update",
-			body:       `{"model":"gpt-6.1-sol","reasoning":{"effort":"high"},"input":[{"role":"user","content":"ok"}]}`,
+			body:       `{"model":"gpt-6-sol","reasoning":{"effort":"high"},"input":[{"role":"user","content":"ok"}]}`,
 			wantEffort: "high", wantLevel: thinking.LevelHigh, wantMode: thinking.ModeLevel, wantBaseline: thinking.LevelHigh,
 		},
 		{
 			name:       "update without top-level effort",
-			body:       `{"model":"gpt-6.1-sol","input":[{"type":"configuration_update","reasoning":{"effort":"xhigh"}}]}`,
+			body:       `{"model":"gpt-6-sol","input":[{"type":"configuration_update","reasoning":{"effort":"xhigh"}}]}`,
 			wantEffort: "xhigh", wantLevel: thinking.LevelXHigh, wantMode: thinking.ModeLevel,
 		},
 		{
 			name:       "unsupported none uses minimum effort",
-			body:       `{"model":"gpt-6.1-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}}]}`,
-			wantBody:   `{"model":"gpt-6.1-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}}]}`,
+			body:       `{"model":"gpt-6-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}}]}`,
+			wantBody:   `{"model":"gpt-6-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}}]}`,
 			wantEffort: "low", wantLevel: thinking.LevelLow, wantMode: thinking.ModeLevel, wantBaseline: thinking.LevelHigh,
 		},
 	}
@@ -399,13 +399,13 @@ func TestApplyThinkingLogsNativeResponsesEffectiveEffort(t *testing.T) {
 					var applied []byte
 					var err error
 					if bound {
-						modelInfo := registry.LookupModelInfo("gpt-6.1-sol", "codex")
+						modelInfo := registry.LookupModelInfo("gpt-6-sol", "codex")
 						if modelInfo == nil || !modelInfo.SupportConfigurationUpdate {
-							t.Fatal("gpt-6.1-sol must support configuration updates")
+							t.Fatal("gpt-6-sol must support configuration updates")
 						}
-						applied, err = thinking.ApplyThinkingWithModelInfo(body, body, "gpt-6.1-sol", "codex", "codex", "codex", modelInfo)
+						applied, err = thinking.ApplyThinkingWithModelInfo(body, body, "gpt-6-sol", "codex", "codex", "codex", modelInfo)
 					} else {
-						applied, err = thinking.ApplyThinking(body, "gpt-6.1-sol", "codex", "codex", "codex")
+						applied, err = thinking.ApplyThinking(body, "gpt-6-sol", "codex", "codex", "codex")
 					}
 					if err != nil {
 						t.Fatalf("ApplyThinking() error = %v", err)
@@ -431,7 +431,7 @@ func TestApplyThinkingLogsNativeResponsesEffectiveEffort(t *testing.T) {
 								continue
 							}
 							found = true
-							if entry.Level != log.DebugLevel || entry.Data["provider"] != "codex" || entry.Data["model"] != "gpt-6.1-sol" ||
+							if entry.Level != log.DebugLevel || entry.Data["provider"] != "codex" || entry.Data["model"] != "gpt-6-sol" ||
 								entry.Data["mode"] != tc.wantMode || entry.Data["budget"] != 0 || entry.Data["level"] != tc.wantLevel {
 								t.Errorf("unexpected native Responses log %q fields: %v", message, entry.Data)
 							}
@@ -445,6 +445,52 @@ func TestApplyThinkingLogsNativeResponsesEffectiveEffort(t *testing.T) {
 						}
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestApplyThinkingLogsExecutionProvider(t *testing.T) {
+	logger := log.StandardLogger()
+	previousLevel := logger.GetLevel()
+	previousHooks := logger.ReplaceHooks(make(log.LevelHooks))
+	hook := logtest.NewLocal(logger)
+	logger.SetLevel(log.DebugLevel)
+	t.Cleanup(func() {
+		logger.ReplaceHooks(previousHooks)
+		logger.SetLevel(previousLevel)
+	})
+
+	const bodyLog = "thinking: original config from request |"
+	const suffixLog = "thinking: config from model suffix |"
+	const processedLog = "thinking: processed config to apply |"
+	for _, tc := range []struct {
+		name, provider, modelType, suffix string
+		wantEffort, wantSourceLog         string
+	}{
+		{"Copilot request body", "copilot", "copilot", "", "medium", bodyLog},
+		{"Copilot model suffix", "copilot", "copilot", "(high)", "high", suffixLog},
+		{"configured executor differs from model type", "compat-upstream", "openai-compatibility", "", "medium", bodyLog},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook.Reset()
+			model := &registry.ModelInfo{ID: "gpt-6-luna", Type: tc.modelType, Thinking: &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}}}
+			doc := ojson.NewDocString(`{"reasoning":{"effort":"low"}}`)
+			source := []byte(`{"reasoning_effort":"medium"}`)
+			if err := thinking.ApplyThinkingWithModelInfoDoc(doc, source, model.ID+tc.suffix, "openai", "openai-response", tc.provider, model); err != nil {
+				t.Fatal(err)
+			}
+			if got := doc.Get("reasoning.effort").String(); got != tc.wantEffort {
+				t.Errorf("reasoning.effort = %q, want %q", got, tc.wantEffort)
+			}
+			entries := hook.AllEntries()
+			if len(entries) != 2 || entries[0].Message != tc.wantSourceLog || entries[1].Message != processedLog {
+				t.Fatalf("expected %q and %q, got %v", tc.wantSourceLog, processedLog, entries)
+			}
+			for _, entry := range entries {
+				if got := entry.Data["provider"]; got != tc.provider {
+					t.Errorf("%q provider = %v, want %q", entry.Message, got, tc.provider)
+				}
 			}
 		})
 	}

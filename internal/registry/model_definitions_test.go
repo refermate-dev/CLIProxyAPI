@@ -17,9 +17,9 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 		capable []string
 	}{
 		{name: "free", models: GetCodexFreeModels, capable: []string{"gpt-6-luna"}},
-		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"}},
-		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"}},
-		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"}},
+		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
 	} {
 		t.Run(tier.name, func(t *testing.T) {
 			byID := make(map[string]*ModelInfo)
@@ -120,51 +120,6 @@ func TestGeminiVertexModelsUseFlashLiteReleaseID(t *testing.T) {
 	}
 
 	t.Fatalf("Vertex models do not contain %q", releaseID)
-}
-
-func TestWithClaudeBuiltinsReplacesSonnet5WithSonnet55(t *testing.T) {
-	remote := []*ModelInfo{{ID: "claude-opus-5-5"}, {ID: claudeRetiredSonnet5ModelID}}
-	models := WithClaudeBuiltins(remote)
-	var ids []string
-	for _, model := range models {
-		ids = append(ids, model.ID)
-	}
-	if len(ids) != 2 || ids[0] != "claude-opus-5-5" || ids[1] != claudeBuiltinSonnet55ModelID {
-		t.Fatalf("model IDs = %v, want [claude-opus-5-5 %s]", ids, claudeBuiltinSonnet55ModelID)
-	}
-	if len(remote) != 2 || remote[1].ID != claudeRetiredSonnet5ModelID {
-		t.Fatalf("input slice was mutated: %+v", remote)
-	}
-}
-
-func TestWithCodexSolBuiltinsReplacesSol6WithSol61(t *testing.T) {
-	remote := []*ModelInfo{{ID: "gpt-6-astra"}, {ID: codexRetiredSol6ModelID}}
-	models := WithCodexSolBuiltins(remote)
-	var ids []string
-	for _, model := range models {
-		ids = append(ids, model.ID)
-	}
-	if len(ids) != 2 || ids[0] != "gpt-6-astra" || ids[1] != codexBuiltinSol61ModelID {
-		t.Fatalf("model IDs = %v, want [gpt-6-astra %s]", ids, codexBuiltinSol61ModelID)
-	}
-	if len(remote) != 2 || remote[1].ID != codexRetiredSol6ModelID {
-		t.Fatalf("input slice was mutated: %+v", remote)
-	}
-	if LookupStaticModelInfo(codexRetiredSol6ModelID) != nil {
-		t.Fatalf("LookupStaticModelInfo(%q) != nil, want the retired model gone", codexRetiredSol6ModelID)
-	}
-	for _, tier := range [][]*ModelInfo{GetCodexTeamModels(), GetCodexPlusModels(), GetCodexProModels()} {
-		found := false
-		for _, model := range tier {
-			if model.ID == codexRetiredSol6ModelID {
-				t.Fatalf("tier still lists %q", codexRetiredSol6ModelID)
-			}
-			found = found || model.ID == codexBuiltinSol61ModelID
-		}
-		if !found {
-			t.Fatalf("tier does not list %q", codexBuiltinSol61ModelID)
-		}
-	}
 }
 
 func TestWithXAIBuiltinsIncludesImage20(t *testing.T) {
@@ -441,57 +396,57 @@ func TestGetDevinModelsFallback(t *testing.T) {
 	foundDeepSeekV4Flash := false
 	foundDeepSeekV41Flash := false
 	for _, m := range devinModels {
-		if m != nil && m.ID == "devin/swe-2" {
+		if m != nil && m.ID == "swe-2" {
 			foundSWE2 = true
 			if m.Type != "devin" {
-				t.Errorf("devin/swe-2 Type = %q, want devin", m.Type)
+				t.Errorf("swe-2 Type = %q, want devin", m.Type)
 			}
 		}
-		if m != nil && m.ID == "devin/claude-fable-5-1" {
+		if m != nil && m.ID == "claude-fable-5-1" {
 			foundFable = true
 		}
-		if m != nil && m.ID == "devin/gemini-3-8-flash" {
+		if m != nil && m.ID == "gemini-3-8-flash" {
 			foundGemini38 = true
 			if m.OwnedBy != "google" {
-				t.Errorf("devin/gemini-3-8-flash OwnedBy = %q, want google", m.OwnedBy)
+				t.Errorf("gemini-3-8-flash OwnedBy = %q, want google", m.OwnedBy)
 			}
 		}
-		if m != nil && m.ID == "devin/grok-4-6" {
+		if m != nil && m.ID == "grok-4-6" {
 			foundGrok46 = true
 			if m.OwnedBy != "xai" {
-				t.Errorf("devin/grok-4-6 OwnedBy = %q, want xai", m.OwnedBy)
+				t.Errorf("grok-4-6 OwnedBy = %q, want xai", m.OwnedBy)
 			}
 		}
-		if m != nil && m.ID == "devin/deepseek-v4-flash" {
+		if m != nil && m.ID == "deepseek-v4-flash" {
 			foundDeepSeekV4Flash = true
 			if m.OwnedBy != "deepseek" {
-				t.Errorf("devin/deepseek-v4-flash OwnedBy = %q, want deepseek", m.OwnedBy)
+				t.Errorf("deepseek-v4-flash OwnedBy = %q, want deepseek", m.OwnedBy)
 			}
 		}
-		if m != nil && m.ID == "devin/deepseek-v4-1-flash-1017" {
+		if m != nil && m.ID == "deepseek-v4-1-flash-1017" {
 			foundDeepSeekV41Flash = true
 			if m.OwnedBy != "deepseek" {
-				t.Errorf("devin/deepseek-v4-1-flash-1017 OwnedBy = %q, want deepseek", m.OwnedBy)
+				t.Errorf("deepseek-v4-1-flash-1017 OwnedBy = %q, want deepseek", m.OwnedBy)
 			}
 		}
 	}
 	if !foundSWE2 {
-		t.Error("expected devin/swe-2 in GetDevinModels()")
+		t.Error("expected swe-2 in GetDevinModels()")
 	}
 	if !foundFable {
-		t.Error("expected devin/claude-fable-5-1 in GetDevinModels()")
+		t.Error("expected claude-fable-5-1 in GetDevinModels()")
 	}
 	if !foundGemini38 {
-		t.Error("expected devin/gemini-3-8-flash in GetDevinModels()")
+		t.Error("expected gemini-3-8-flash in GetDevinModels()")
 	}
 	if !foundGrok46 {
-		t.Error("expected devin/grok-4-6 in GetDevinModels()")
+		t.Error("expected grok-4-6 in GetDevinModels()")
 	}
 	if !foundDeepSeekV4Flash {
-		t.Error("expected devin/deepseek-v4-flash in GetDevinModels()")
+		t.Error("expected deepseek-v4-flash in GetDevinModels()")
 	}
 	if !foundDeepSeekV41Flash {
-		t.Error("expected devin/deepseek-v4-1-flash-1017 in GetDevinModels()")
+		t.Error("expected deepseek-v4-1-flash-1017 in GetDevinModels()")
 	}
 
 	byChannel := GetStaticModelDefinitionsByChannel("devin")
@@ -505,54 +460,5 @@ func TestGetDevinModelsFallback(t *testing.T) {
 	}
 	if info.DisplayName != "SWE-2" {
 		t.Errorf("info.DisplayName = %q, want SWE-2", info.DisplayName)
-	}
-}
-
-func TestEmbeddedCatalogLoadsLocallyUsedModels(t *testing.T) {
-	var catalog staticModelsJSON
-	if err := json.Unmarshal(embeddedModelsJSON, &catalog); err != nil {
-		t.Fatalf("decode embedded catalog: %v", err)
-	}
-	if err := validateModelsCatalog(&catalog); err != nil {
-		t.Fatalf("embedded catalog rejected: %v", err)
-	}
-	if getModels() == nil {
-		t.Fatal("embedded catalog did not load at init")
-	}
-	for id, wantType := range map[string]string{
-		"claude-opus-5-5":  "claude",
-		"claude-fable-5-1": "claude",
-		"gpt-6.1-sol":      "openai",
-		"gpt-6-luna":       "openai",
-		"gpt-6-astra":      "openai",
-	} {
-		info := LookupStaticModelInfo(id)
-		if info == nil {
-			t.Errorf("LookupStaticModelInfo(%q) = nil", id)
-			continue
-		}
-		if info.Type != wantType {
-			t.Errorf("LookupStaticModelInfo(%q).Type = %q, want %q", id, info.Type, wantType)
-		}
-	}
-}
-
-func TestSonnetAndSolBuiltinsKeepCatalogDefinitions(t *testing.T) {
-	claude := WithClaudeBuiltins([]*ModelInfo{
-		{ID: "claude-sonnet-5", Description: "retired"},
-		{ID: "claude-sonnet-5-5", Description: "catalog"},
-	})
-	if len(claude) != 1 || claude[0].ID != "claude-sonnet-5-5" || claude[0].Description != "catalog" {
-		t.Fatalf("WithClaudeBuiltins = %+v, want only the catalog Sonnet 5.5", claude)
-	}
-	codex := WithCodexSolBuiltins([]*ModelInfo{
-		{ID: "gpt-6-sol", Description: "retired"},
-		{ID: "gpt-6.1-sol", Description: "catalog"},
-	})
-	if len(codex) != 1 || codex[0].ID != "gpt-6.1-sol" || codex[0].Description != "catalog" {
-		t.Fatalf("WithCodexSolBuiltins = %+v, want only the catalog GPT-6.1 Sol", codex)
-	}
-	if got := WithCodexSolBuiltins(nil); len(got) != 1 || !got[0].SupportConfigurationUpdate {
-		t.Fatalf("WithCodexSolBuiltins(nil) = %+v, want the configuration-update-capable fallback", got)
 	}
 }

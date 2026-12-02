@@ -24,14 +24,11 @@ const (
 	xaiBuiltinVideo15LiteModelID       = "grok-imagine-video-1.5-lite"
 	xaiBuiltinSpeechModelID            = "grok-tts"
 	xaiBuiltinSpeechVoiceModelID       = "grok-voice-tts-1.0"
-	claudeBuiltinSonnet55ModelID       = "claude-sonnet-5-5"
-	claudeRetiredSonnet5ModelID        = "claude-sonnet-5"
-	codexBuiltinSol61ModelID           = "gpt-6.1-sol"
-	codexRetiredSol6ModelID            = "gpt-6-sol"
 )
 
 // staticModelsJSON mirrors the top-level structure of models.json.
 type staticModelsJSON struct {
+	Copilot     []*ModelInfo `json:"copilot"`
 	Claude      []*ModelInfo `json:"claude"`
 	Gemini      []*ModelInfo `json:"gemini"`
 	Vertex      []*ModelInfo `json:"vertex"`
@@ -49,45 +46,12 @@ type staticModelsJSON struct {
 
 // GetClaudeModels returns the standard Claude model definitions.
 func GetClaudeModels() []*ModelInfo {
-	return WithClaudeBuiltins(cloneModelInfos(getModels().Claude))
+	return cloneModelInfos(getModels().Claude)
 }
 
-// WithClaudeBuiltins replaces Claude Sonnet 5 with Claude Sonnet 5.5 so the swap
-// does not depend on the catalog in use. Upstream catalogs list both models, so
-// Sonnet 5 is always filtered; Sonnet 5.5 is added only when the catalog lacks
-// it, so an upstream definition always wins over the local fallback.
-func WithClaudeBuiltins(models []*ModelInfo) []*ModelInfo {
-	filtered := make([]*ModelInfo, 0, len(models)+1)
-	for _, model := range models {
-		if model != nil && strings.EqualFold(strings.TrimSpace(model.ID), claudeRetiredSonnet5ModelID) {
-			continue
-		}
-		filtered = append(filtered, model)
-	}
-	return appendMissingModelInfos(filtered, claudeBuiltinSonnet55ModelInfo())
-}
-
-func claudeBuiltinSonnet55ModelInfo() *ModelInfo {
-	webSearch := true
-	return &ModelInfo{
-		ID:                  claudeBuiltinSonnet55ModelID,
-		Object:              "model",
-		Created:             1790553600, // 2026-09-28
-		OwnedBy:             "anthropic",
-		Type:                "claude",
-		DisplayName:         "Claude Sonnet 5.5",
-		Description:         "Anthropic's best combination of speed and intelligence",
-		ContextLength:       1000000,
-		MaxCompletionTokens: 128000,
-		Thinking: &ThinkingSupport{
-			ZeroAllowed:    true,
-			DynamicAllowed: true,
-			Levels:         []string{"low", "medium", "high", "xhigh", "max"},
-		},
-		SupportedInputModalities:  []string{"text", "image"},
-		SupportedOutputModalities: []string{"text"},
-		NativeCapabilities:        &NativeCapabilities{WebSearch: &webSearch},
-	}
+// GetCopilotModels returns the Copilot presets from the active model catalog.
+func GetCopilotModels() []*ModelInfo {
+	return cloneModelInfos(getModels().Copilot)
 }
 
 // GetGeminiModels returns the standard Gemini model definitions.
@@ -112,17 +76,17 @@ func GetCodexFreeModels() []*ModelInfo {
 
 // GetCodexTeamModels returns model definitions for the Codex team plan tier.
 func GetCodexTeamModels() []*ModelInfo {
-	return WithCodexSolBuiltins(WithCodexBuiltins(cloneModelInfos(getModels().CodexTeam)))
+	return WithCodexBuiltins(cloneModelInfos(getModels().CodexTeam))
 }
 
 // GetCodexPlusModels returns model definitions for the Codex plus plan tier.
 func GetCodexPlusModels() []*ModelInfo {
-	return WithCodexSolBuiltins(WithCodexBuiltins(cloneModelInfos(getModels().CodexPlus)))
+	return WithCodexBuiltins(cloneModelInfos(getModels().CodexPlus))
 }
 
 // GetCodexProModels returns model definitions for the Codex pro plan tier.
 func GetCodexProModels() []*ModelInfo {
-	return WithCodexSolBuiltins(WithCodexBuiltins(cloneModelInfos(getModels().CodexPro)))
+	return WithCodexBuiltins(cloneModelInfos(getModels().CodexPro))
 }
 
 // GetKimiModels returns the standard Kimi (Moonshot AI) model definitions.
@@ -133,131 +97,6 @@ func GetKimiModels() []*ModelInfo {
 // GetAntigravityModels returns the standard Antigravity model definitions.
 func GetAntigravityModels() []*ModelInfo {
 	return cloneModelInfos(getModels().Antigravity)
-}
-
-var staticDevinModels = []*ModelInfo{
-	devinBuiltinSWE16SlowModelInfo(),
-	{
-		ID:                  "devin/swe-2",
-		Type:                "devin",
-		OwnedBy:             "cognition",
-		DisplayName:         "SWE-2",
-		ContextLength:       262000,
-		MaxCompletionTokens: 128000,
-		Thinking: &ThinkingSupport{
-			Levels: []string{"medium", "high", "max"},
-		},
-	},
-	{
-		ID:                  "devin/claude-fable-5-1",
-		Type:                "devin",
-		OwnedBy:             "anthropic",
-		DisplayName:         "Claude Fable 5.1",
-		ContextLength:       1000000,
-		MaxCompletionTokens: 64000,
-		Thinking: &ThinkingSupport{
-			Levels: []string{"low", "medium", "high", "xhigh", "max"},
-		},
-	},
-	{
-		ID:                  "devin/gpt-6-astra",
-		Type:                "devin",
-		OwnedBy:             "openai",
-		DisplayName:         "GPT-6 Astra",
-		ContextLength:       1000000,
-		MaxCompletionTokens: 64000,
-		Thinking: &ThinkingSupport{
-			Levels: []string{"low", "medium", "high", "xhigh", "max"},
-		},
-	},
-	{
-		ID:                  "devin/glm-5-2",
-		Type:                "devin",
-		OwnedBy:             "zhipu",
-		DisplayName:         "GLM-5.2",
-		ContextLength:       200000,
-		MaxCompletionTokens: 64000,
-		Thinking: &ThinkingSupport{
-			Levels: []string{"none", "high"},
-		},
-	},
-	{
-		ID:                  "devin/glm-5-3",
-		Type:                "devin",
-		OwnedBy:             "zhipu",
-		DisplayName:         "GLM-5.3",
-		ContextLength:       1048576,
-		MaxCompletionTokens: 128000,
-		Thinking: &ThinkingSupport{
-			Levels: []string{"low", "high", "max"},
-		},
-	},
-	{
-		ID:                  "devin/glm-5-3-flash",
-		Type:                "devin",
-		OwnedBy:             "zhipu",
-		DisplayName:         "GLM-5.3 Flash",
-		ContextLength:       1000000,
-		MaxCompletionTokens: 128000,
-		Thinking: &ThinkingSupport{
-			Levels: []string{"low", "high", "max"},
-		},
-	},
-	{
-		ID:                  "devin/gpt-5-6-sol",
-		Type:                "devin",
-		OwnedBy:             "openai",
-		DisplayName:         "GPT-5.6 Sol",
-		ContextLength:       1000000,
-		MaxCompletionTokens: 128000,
-		Thinking: &ThinkingSupport{
-			Levels: []string{"none", "low", "medium", "high", "xhigh", "max"},
-		},
-	},
-	{
-		ID:                  "devin/gemini-3-8-flash",
-		Type:                "devin",
-		OwnedBy:             "google",
-		DisplayName:         "Gemini 3.8 Flash",
-		ContextLength:       1048576,
-		MaxCompletionTokens: 65536,
-		Thinking: &ThinkingSupport{
-			Levels: []string{"low", "medium", "high"},
-		},
-	},
-	{
-		ID:                  "devin/grok-4-6",
-		Type:                "devin",
-		OwnedBy:             "xai",
-		DisplayName:         "Grok 4.6",
-		ContextLength:       500000,
-		MaxCompletionTokens: 131072,
-		Thinking: &ThinkingSupport{
-			Levels: []string{"low", "medium", "high", "xhigh"},
-		},
-	},
-	{
-		ID:                  "devin/deepseek-v4-flash",
-		Type:                "devin",
-		OwnedBy:             "deepseek",
-		DisplayName:         "DeepSeek V4 Flash",
-		ContextLength:       1048576,
-		MaxCompletionTokens: 64000,
-		Thinking: &ThinkingSupport{
-			Levels: []string{"high", "max"},
-		},
-	},
-	{
-		ID:                  "devin/deepseek-v4-1-flash",
-		Type:                "devin",
-		OwnedBy:             "deepseek",
-		DisplayName:         "DeepSeek V4.1 Flash",
-		ContextLength:       1048576,
-		MaxCompletionTokens: 64000,
-		Thinking: &ThinkingSupport{
-			Levels: []string{"high", "max"},
-		},
-	},
 }
 
 // AntigravityWebSearchModelFor returns the Antigravity model that should run a
@@ -304,45 +143,6 @@ func WithCodexBuiltins(models []*ModelInfo) []*ModelInfo {
 		codexBuiltinImage26SunburstModelInfo(),
 		codexBuiltinImage26ModelInfo(),
 	)
-}
-
-// WithCodexSolBuiltins replaces GPT-6 Sol with GPT-6.1 Sol on the paid Codex
-// tiers so the swap does not depend on the catalog in use. Upstream catalogs list
-// both models, so GPT-6 Sol is always filtered; GPT-6.1 Sol is added only when
-// the catalog lacks it. Free has never listed Sol, so it is left alone.
-func WithCodexSolBuiltins(models []*ModelInfo) []*ModelInfo {
-	filtered := make([]*ModelInfo, 0, len(models)+1)
-	for _, model := range models {
-		if model != nil && strings.EqualFold(strings.TrimSpace(model.ID), codexRetiredSol6ModelID) {
-			continue
-		}
-		filtered = append(filtered, model)
-	}
-	return appendMissingModelInfos(filtered, codexBuiltinSol61ModelInfo())
-}
-
-func codexBuiltinSol61ModelInfo() *ModelInfo {
-	webSearch := true
-	return &ModelInfo{
-		ID:                  codexBuiltinSol61ModelID,
-		Object:              "model",
-		Created:             1790640000, // 2026-09-29
-		OwnedBy:             "openai",
-		Type:                "openai",
-		DisplayName:         "GPT 6.1 Sol",
-		Version:             "gpt-6.1",
-		Description:         "GPT-6.1 Sol Codex model.",
-		ContextLength:       272000,
-		MaxCompletionTokens: 128000,
-		SupportedParameters: []string{"tools"},
-		Thinking: &ThinkingSupport{
-			Levels: []string{"low", "medium", "high", "xhigh", "max"},
-		},
-		SupportedInputModalities:   []string{"text", "image"},
-		SupportedOutputModalities:  []string{"text"},
-		NativeCapabilities:         &NativeCapabilities{WebSearch: &webSearch},
-		SupportConfigurationUpdate: true,
-	}
 }
 
 // WithXAIBuiltins injects hard-coded xAI image, video, and speech model definitions
@@ -620,30 +420,6 @@ func upsertModelInfos(models []*ModelInfo, extras ...*ModelInfo) []*ModelInfo {
 	return filtered
 }
 
-// appendMissingModelInfos appends a clone of each extra whose ID the list does
-// not already contain. Unlike upsertModelInfos it never replaces an existing
-// definition, so a catalog entry wins over a local fallback.
-func appendMissingModelInfos(models []*ModelInfo, extras ...*ModelInfo) []*ModelInfo {
-	present := make(map[string]struct{}, len(models))
-	for _, model := range models {
-		if model != nil {
-			present[strings.ToLower(strings.TrimSpace(model.ID))] = struct{}{}
-		}
-	}
-	for _, extra := range extras {
-		if extra == nil {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(extra.ID))
-		if _, exists := present[key]; exists || key == "" {
-			continue
-		}
-		present[key] = struct{}{}
-		models = append(models, cloneModelInfo(extra))
-	}
-	return models
-}
-
 // cloneModelInfos returns a shallow copy of the slice with each element deep-cloned.
 func cloneModelInfos(models []*ModelInfo) []*ModelInfo {
 	if len(models) == 0 {
@@ -670,56 +446,74 @@ func cloneModelInfos(models []*ModelInfo) []*ModelInfo {
 //   - antigravity
 //   - xai
 //   - devin
+//   - copilot
 //   - meta
 func GetStaticModelDefinitionsByChannel(channel string) []*ModelInfo {
-	key := strings.ToLower(strings.TrimSpace(channel))
-	switch key {
+	return cloneModelInfos(staticModelDefinitionsByChannel(strings.ToLower(strings.TrimSpace(channel))))
+}
+
+// staticModelDefinitionsByChannel returns read-only catalog entries for a normalized channel.
+func staticModelDefinitionsByChannel(channel string) []*ModelInfo {
+	data := getModels()
+	if data == nil {
+		data = &staticModelsJSON{}
+	}
+	switch channel {
 	case "claude":
-		return GetClaudeModels()
-	case "gemini":
-		return GetGeminiModels()
-	case "gemini-interactions":
-		return GetGeminiModels()
+		return data.Claude
+	case "gemini", "gemini-interactions":
+		return data.Gemini
 	case "vertex":
-		return GetGeminiVertexModels()
+		return data.Vertex
 	case "aistudio":
-		return GetAIStudioModels()
+		return data.AIStudio
 	case "codex":
-		return GetCodexProModels()
+		return WithCodexBuiltins(data.CodexPro)
 	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
-		return GetKimiModels()
+		return data.Kimi
 	case "antigravity":
-		return GetAntigravityModels()
+		return data.Antigravity
 	case "xai", "x-ai", "grok":
-		return GetXAIModels()
+		return WithXAIBuiltins(data.XAI)
+	case "copilot":
+		return data.Copilot
 	case "devin":
-		return GetDevinModels()
+		return devinModelDefinitions()
 	case "meta", "muse":
-		return GetMetaModels()
+		return data.Meta
 	default:
 		return nil
 	}
 }
 
 // LookupStaticModelInfoByChannel searches one provider-specific static section.
+// A channel-qualified query can also match a bare catalog ID.
 // It does not fall back across providers, so callers can preserve provenance.
 func LookupStaticModelInfoByChannel(modelID, channel string) *ModelInfo {
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
 		return nil
 	}
-	models := GetStaticModelDefinitionsByChannel(channel)
-	for _, model := range models {
-		if model != nil && model.ID == modelID {
-			return cloneModelInfo(model)
+	channel = strings.ToLower(strings.TrimSpace(channel))
+	models := staticModelDefinitionsByChannel(channel)
+	if model := findStaticModel(models, modelID); model != nil {
+		return cloneModelInfo(model)
+	}
+	if prefix, nativeID, qualified := strings.Cut(modelID, "/"); qualified && nativeID != "" && strings.EqualFold(prefix, channel) {
+		model := findStaticModel(models, nativeID)
+		if lowerID := strings.ToLower(nativeID); model == nil && lowerID != nativeID {
+			model = findStaticModel(models, lowerID)
+		}
+		if model != nil {
+			info := cloneModelInfo(model)
+			info.ID = channel + "/" + info.ID
+			return info
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(channel), "claude") {
+	if channel == "claude" {
 		for _, familyID := range claudeFamilyModelIDs(modelID) {
-			for _, model := range models {
-				if model != nil && model.ID == familyID {
-					return cloneModelInfo(model)
-				}
+			if model := findStaticModel(models, familyID); model != nil {
+				return cloneModelInfo(model)
 			}
 		}
 	}
@@ -734,41 +528,54 @@ func GetMetaModels() []*ModelInfo {
 // LookupStaticModelInfo searches all static model definitions for a model by ID.
 // Returns nil if no matching model is found.
 func LookupStaticModelInfo(modelID string) *ModelInfo {
+	return lookupStaticModelInfo(modelID, devinModelDefinitions())
+}
+
+func lookupStaticModelInfo(modelID string, additionalCatalog []*ModelInfo) *ModelInfo {
+	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
 		return nil
 	}
+	if channel, _, qualified := strings.Cut(modelID, "/"); qualified {
+		if info := LookupStaticModelInfoByChannel(modelID, channel); info != nil {
+			return info
+		}
+	}
 
 	data := getModels()
-	allModels := [][]*ModelInfo{
-		WithClaudeBuiltins(data.Claude),
+	if data == nil {
+		data = &staticModelsJSON{}
+	}
+	for _, models := range [][]*ModelInfo{
+		data.Claude,
 		data.Gemini,
 		data.Vertex,
 		data.AIStudio,
-		WithCodexSolBuiltins(data.CodexPro),
+		data.CodexPro,
 		data.Kimi,
 		data.Antigravity,
 		data.XAI,
-		GetDevinModels(),
-		GetMetaModels(),
-	}
-	for _, models := range allModels {
-		for _, m := range models {
-			if m != nil && m.ID == modelID {
-				return cloneModelInfo(m)
-			}
+		data.Meta,
+		data.Copilot,
+		// Keep the existing lookup order for bare IDs shared with independent catalogs.
+		additionalCatalog,
+	} {
+		if model := findStaticModel(models, modelID); model != nil {
+			return cloneModelInfo(model)
 		}
 	}
+	if strings.HasPrefix(modelID, "claude-") {
+		return LookupStaticModelInfoByChannel(modelID, "claude")
+	}
+	return nil
+}
 
-	// Dated and bracketed Claude variants (claude-sonnet-5-5-20261001,
-	// claude-opus-5-5[1m]) share the capabilities of their catalog entry.
-	for _, familyID := range claudeFamilyModelIDs(modelID) {
-		for _, m := range data.Claude {
-			if m != nil && m.ID == familyID {
-				return cloneModelInfo(m)
-			}
+func findStaticModel(models []*ModelInfo, modelID string) *ModelInfo {
+	for _, model := range models {
+		if model != nil && model.ID == modelID {
+			return model
 		}
 	}
-
 	return nil
 }
 
