@@ -85,6 +85,12 @@ go build -o test-output ./cmd/server && rm test-output # Verify compile (REQUIRE
 - For non-trivial changes, review the completed plan once before implementation
   and the complete task diff once after focused verification. In a dirty
   checkout, pass only exact task paths.
+- Treat reviewer output as an isolated second opinion, not authority. Reviewers
+  see only the files or lines you send (plus public web docs), not `AGENTS.md`,
+  `CONTEXT.md`, `docs/adr/`, surrounding code, or user decisions from the
+  current conversation. Cross-check every finding against conversation context
+  and repo rules before applying it; reject and document findings that
+  contradict explicit user intent or local constraints.
 - Reviewer tests: `node --test scripts/reviewer.test.mjs`. Use
   `REVIEWER_DRY_RUN=1` to print what would be sent without sending it.
 - `CLAUDE.md` includes this file through `@AGENTS.md`; keep that import intact.
